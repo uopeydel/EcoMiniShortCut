@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="src/EcoMiniShortCut/EcoMiniShortCut.csproj" />
+  <Project Path="tests/EcoMiniShortCut.Tests/EcoMiniShortCut.Tests.csproj" />
+</Solution>

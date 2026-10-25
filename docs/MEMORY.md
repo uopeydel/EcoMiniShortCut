@@ -1,0 +1,74 @@
+# How EcoMiniShortCut works without d3d8.dll (2026-10-25)
+
+eco.exe neko935 (1.239.0.1, 32 bit, ASLR on). Addresses are Ghidra addresses (image base 0x400000); the program adds the real
+image base. Sources: EcoTools `work/output/exeindex/decomp` (Ghidra decompile of every function), EcoTools docs/exe/SKILL_COMMAND.md,
+GROUND_SKILL.md, SKILL_USE.md, then checked live on 3 running games (Carldy, HelperI, HelperX).
+
+## สรุปภาษาไทย
+
+- **อ่าน**: ทุกอย่างอ่านจากหน่วยความจำของเกม (ชื่อ, สกิลที่เรียน + เลเวล, ผู้เล่น / พาร์ทเนอร์รอบตัว + ช่องยืน, สถานะกำลังร่าย) ไม่ใช้ log แพ็กเก็ต
+- **สั่ง**: วางโค้ด x86 เล็ก ๆ (บล็อก 4 KB) เป็น window procedure ของหน้าต่างเกม แล้วส่งข้อความ 0xBE51 หาหน้าต่าง:
+  เกมรันโค้ดนั้นใน thread ของเกมเอง (ระหว่างเฟรม เหมือน Present ของ d3d8.dll) และเรียกฟังก์ชันกดสกิลของ client ชุดเดียวกับ d3d8.dll
+- client ตรวจระยะ / MP / คูลดาวน์ / มองเห็น และสร้าง packet เอง (token สุ่มของ 0x1387 ด้วย): ไม่ได้ส่ง packet ปลอม
+- ก่อนติดตั้งตรวจ byte ต้นฟังก์ชันทั้ง 4 ตัว (เหมือน d3d8.dll): eco.exe คนละรุ่น = ไม่ทำอะไร
+
+## Data read from memory
+
+| what | where | from |
+|---|---|---|
+| world object | `*(u32*)0x095A9C64` | `mov ecx, [0x095A9C64]` before FUN_008E6360 / FUN_008E4530 callers (e.g. FUN_00915610) |
+| own actor id | world +0x34CC0 | FUN_008E6370 |
+| own actor (player object) | world +0x34CC4 | FUN_008E6360 |
+| actor lists | world +0x14 players (own + others), +0x1C monsters, +0x24 NPCs, +0x2C partners / pets, ... +0x64 | FUN_008E4530 searches 11 MSVC `std::map<int, actor*>` (head ptr, size; node [0] left, [1] parent, [2] right, +0xD isnil, [4] key, [5] value; FUN_008CFDD0) |
+| actor valid | actor +0x122C8 byte == 1 | FUN_008E4530 |
+| position | actor +0x11824 float x, +0x1182C float z (1/100 cell from the map centre) | FUN_009309A0 |
+| cell | `(int)((W*100*0.5 + (int)(x*100)*0.01)*0.01)`, `(int)((H*100*0.5 - (int)(z*100)*0.01)*0.01)`, W / H = u16 at grid 0x095AE7AC +0x28 / +0x2A | FUN_0053BBF0 |
+| name | actor +0x118D4 UTF-16 (players and partners; monsters keep something else there) | live scan: HelperI / HelperX / Carldy / Tiny9 / Tiny10 |
+| skills | own actor: ids u16[100] at +0x12714 + group*200, level byte[100] at +0x12E1C + group*100, 9 groups (level 0 = not learned; +0x13524 = job level needed) | FUN_0053D510 (0x0226 handler) |
+| skill state | own actor +0x123E4 u32: 0 idle, 1 aiming, 2 sent, 3 casting, 4 queued, 5 skill effect playing (seen live) | FUN_008BF1A0, FUN_009200F0 |
+| aim mode | 0x0960334C (0 none) | GROUND_SKILL.md |
+| walk then cast | 0x09603348 (0 none) | GROUND_SKILL.md |
+
+Busy = skill state != 0 or aim != 0 or walk-cast != 0. Seen live: idle 0; 300 ms after a self skill 5; after a picked / ground skill 3; back to 0 when done.
+
+## Skill table (data/effect/effect.ssp in the game folder)
+
+Record 728 bytes per skill level: u16 id, name UTF-16 at 4-131, **byte 0x284 active (0 = passive: the skill info window FUN_007DDC60
+writes GAME_SKILL_INFO_PASSIVE)**, level 0x286, MP 0x288, SP 0x28A, range 0x28E, target kind 0x28F (1 self, 2 actor, 3 actor / self,
+4 ground), use flags u16 0x29A (0x40 support, 0x10 attack).
+Buff = active, not attack, and (kind 1, or support). The Nekogame client's effect.ssp already has English names.
+
+## Calling the client (no d3d8.dll)
+
+Block in eco.exe (VirtualAllocEx, RWX, 4 KB):
+
+| offset | what |
+|---|---|
+| 0x000 | new window procedure: `msg == 0xBE51` -> `call block+0x100`, return eax; else `CallWindowProc(orig, ...)` |
+| 0x080 | install thread: `orig = GetWindowLong(hwnd, GWL_WNDPROC)`, `SetWindowLong(hwnd, GWL_WNDPROC, block)` |
+| 0x0C0 | query thread: current window procedure (exit code) |
+| 0x100 | command, rewritten each time: `FUN_009200F0(skill, level)`; then `FUN_0091A390(actor)` or `FUN_0091A0B0(x, y)`; if aim mode is still set after the pick (client refused: range / sight / path), store it at 0x204 and call `FUN_00915440()` (cancel aim, like d3d8.dll) |
+| 0x200 | original window procedure |
+| 0x204 | aim mode after the pick |
+| 0xF00 | "EMSC", version 1, hwnd, block: a restarted EcoMiniShortCut finds and reuses its block instead of adding another |
+
+- user32 addresses inside the 32-bit game come from its own module list + the PE export table read from game memory (this program is 64 bit).
+- The A or W user32 functions are chosen by IsWindowUnicode.
+- `SendMessageTimeout(hwnd, 0xBE51, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000)`: the game thread runs the command between frames while it
+  pumps messages. The block is left in place when this program closes. It only forwards messages then.
+- Byte checks before installing: `55 8B EC 81 EC DC 02 00 00 A1 [cookie 0x00CFE83C]` (0x9200F0), `... 00 03 00 00 A1 [cookie]` (0x91A390),
+  `... F8 02 00 00 A1 [cookie]` (0x91A0B0), `8B 0D [0x095A9C64] E8 15 0F FD FF 85 C0` (0x915440), each with the rebased address.
+
+## Live checks 2026-10-25
+
+- `--dump` on 3 games: names, maps and cells sensible (Carldy 20104000 17x25 cell 9,12; HelperX partner Tiny9 at distance 5); Carldy buff list
+  = 16 active buffs (passives 101 / 104 / 803 removed by byte 0x284).
+- `--cast` on Carldy: 3368 Cardinal (self) ok, state 5; 3075 Holy Weapon on own actor ok, state 3, aim 0; 3434 Gospel on own cell 9,12 ok, state 3;
+  state 0 again a few seconds later; all games kept responding.
+- GUI: two rows for Carldy due in the same second: row 1 "ใช้แล้ว 14:53:36", row 2 "ข้าม: กำลังร่าย / เล็งอยู่ 14:53:36".
+- Test `HookLiveTests`: install / run / reuse / pass-through on the 32-bit `C:\Windows\SysWOW64\charmap.exe`.
+
+## Open
+
+- Other players' names at +0x118D4 are assumed from the same class as the own actor (players map +0x14); no other player was near in the check.
+- Casting on another player was not tried live (only on self / own cell); the client function is the same one d3d8.dll uses.

@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- หน้าต่าง Win32 ล้วน + Native AOT = exe ไฟล์เดียว เล็ก ไม่ต้องลง .NET; คำสั่ง dump / cast = โหมดบรรทัดคำสั่ง (ต่อ console ของผู้เรียก) -->
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>EcoMiniShortCut</RootNamespace>
+    <AssemblyName>EcoMiniShortCut</AssemblyName>
+    <PublishAot>true</PublishAot>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- ชื่อสกิลภาษาอังกฤษ (EcoTools docs/gamedb/skill_names_en.json): ชื่อญี่ปุ่น -> อังกฤษ -->
+    <EmbeddedResource Include="skill_names_en.json" LogicalName="skill_names_en.json" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="EcoMiniShortCut.Tests" />
+  </ItemGroup>
+  <!-- ไอคอนโปรแกรม: icon.png ที่รากของ repo = ไอคอนของ exe + หน้าต่าง (สร้าง .ico ใหม่ทุก build; วิธีเดียวกับ eco-crawler) -->
+  <PropertyGroup>
+    <AppIconPng>$(MSBuildThisFileDirectory)..\..\icon.png</AppIconPng>
+    <AppIconIco>$(MSBuildThisFileDirectory)obj\EcoMiniShortCut.ico</AppIconIco>
+    <ApplicationIcon Condition="Exists('$(AppIconPng)')">$(AppIconIco)</ApplicationIcon>
+  </PropertyGroup>
+  <UsingTask TaskName="PngToIco" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Png ParameterType="System.String" Required="true" />
+      <Ico ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        // .ico ที่มีรูป PNG หนึ่งรูปข้างใน: หัว 6 ไบต์ + รายการ 16 ไบต์ + ไบต์ของ PNG; ขนาดจากหัว IHDR ของ PNG
+        var png = System.IO.File.ReadAllBytes(Png);
+        int w = (png[16] << 24) | (png[17] << 16) | (png[18] << 8) | png[19];
+        int h = (png[20] << 24) | (png[21] << 16) | (png[22] << 8) | png[23];
+        var ms = new System.IO.MemoryStream();
+        var bw = new System.IO.BinaryWriter(ms);
+        bw.Write((short)0); bw.Write((short)1); bw.Write((short)1);
+        bw.Write((byte)(w >= 256 ? 0 : w)); bw.Write((byte)(h >= 256 ? 0 : h)); bw.Write((byte)0); bw.Write((byte)0);
+        bw.Write((short)1); bw.Write((short)32); bw.Write(png.Length); bw.Write(22);
+        bw.Write(png);
+        System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(Ico));
+        System.IO.File.WriteAllBytes(Ico, ms.ToArray());
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="MakeAppIcon" BeforeTargets="BeforeBuild;CoreCompile" Condition="Exists('$(AppIconPng)')" Inputs="$(AppIconPng)" Outputs="$(AppIconIco)">
+    <PngToIco Png="$(AppIconPng)" Ico="$(AppIconIco)" />
+  </Target>
+</Project>
