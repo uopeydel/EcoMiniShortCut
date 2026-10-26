@@ -24,10 +24,13 @@ sealed unsafe class MainWindow
     bool updating;
 
     // ตำแหน่ง / ความกว้างของแต่ละคอลัมน์ (96 dpi)
-    static readonly int[] X = [10, 175, 420, 465, 640, 695, 745, 975];
-    static readonly int[] W = [160, 240, 40, 170, 50, 48, 225, 26];
-    static readonly string[] Head = ["ตัวละคร", "สกิลบัฟ (เลเวลที่มี)", "Lv", "เป้าหมาย (≤5 ช่อง)", "ทุก (วิ)", "", "สถานะ", ""];
-    const int Top = 64, RowH = 30, ClientW = 1010;
+    // หน้าจอกะทัดรัด (ผู้ใช้ 2026-10-26): ฟอนต์เล็ก แถวเตี้ย; รายการที่กางออกกว้างกว่าช่อง (CB_SETDROPPEDWIDTH) ให้อ่านชื่อเต็มได้
+    static readonly int[] X = [6, 110, 274, 304, 418, 456, 476, 632];
+    static readonly int[] W = [100, 160, 26, 110, 34, 16, 152, 20];
+    static readonly int[] DropW = [160, 300, 0, 200, 0, 0, 0, 0];
+    static readonly string[] Head = ["ตัวละคร", "สกิลบัฟ", "Lv", "เป้าหมาย ≤5 ช่อง", "ทุก วิ", "", "สถานะ", ""];
+    const int Top = 42, RowH = 24, ClientW = 658;
+    const uint CbSetDroppedWidth = 0x0160;
 
     sealed class RowUi
     {
@@ -61,15 +64,15 @@ sealed unsafe class MainWindow
             };
             Native.RegisterClassEx(ref wc);
         }
-        font = Native.CreateFont(-S(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
+        font = Native.CreateFont(-S(11), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
         const uint style = Native.WsOverlapped | Native.WsCaption | Native.WsSysMenu | Native.WsMinimizeBox | Native.WsClipChildren;
-        hwnd = Native.CreateWindowEx(0, "EcoMiniShortCut", "EcoMiniShortCut - บัฟอัตโนมัติ", style, 100, 100, S(ClientW), S(200), 0, 0, inst, 0);
+        hwnd = Native.CreateWindowEx(0, "EcoMiniShortCut", "EcoMiniShortCut", style, 100, 100, S(ClientW), S(120), 0, 0, inst, 0);
         if (hwnd == 0) return 1;
 
-        addButton = Child("BUTTON", "+ เพิ่มแถว", Native.BsPushButton | Native.WsTabStop, S(10), S(10), S(110), S(28), IdAdd);
-        info = Child("STATIC", "", Native.SsLeft | Native.SsNoPrefix | Native.SsEndEllipsis, S(130), S(16), S(ClientW - 140), S(22), IdInfo);
+        addButton = Child("BUTTON", "+ แถว", Native.BsPushButton | Native.WsTabStop, S(6), S(4), S(50), S(20), IdAdd);
+        info = Child("STATIC", "", Native.SsLeft | Native.SsNoPrefix | Native.SsEndEllipsis, S(64), S(7), S(ClientW - 70), S(16), IdInfo);
         for (int c = 0; c < Cols; c++)
-            headers.Add(Child("STATIC", Head[c], Native.SsLeft | Native.SsNoPrefix, S(X[c]), S(44), S(W[c]), S(18), 0));
+            headers.Add(Child("STATIC", Head[c], Native.SsLeft | Native.SsNoPrefix, S(X[c]), S(27), S(W[c] + (c == ColSecs ? 20 : 0)), S(14), 0));
 
         engine.Scan();
         Rebuild();
@@ -107,13 +110,17 @@ sealed unsafe class MainWindow
             int y = S(Top + i * RowH), id = IdRowBase + i * 10;
             r.H[ColChar] = Child("COMBOBOX", "", Native.CbsDropDownList | Native.WsVScroll | Native.WsTabStop, S(X[0]), y, S(W[0]), S(300), id + ColChar);
             r.H[ColSkill] = Child("COMBOBOX", "", Native.CbsDropDownList | Native.WsVScroll | Native.WsTabStop, S(X[1]), y, S(W[1]), S(400), id + ColSkill);
-            r.H[ColLevel] = Child("EDIT", "", Native.EsNumber | Native.EsCenter | Native.WsTabStop | Native.WsBorder, S(X[2]), y + S(1), S(W[2]), S(24), id + ColLevel);
+            r.H[ColLevel] = Child("EDIT", "", Native.EsNumber | Native.EsCenter | Native.WsTabStop | Native.WsBorder, S(X[2]), y + S(1), S(W[2]), S(19), id + ColLevel);
             r.H[ColTarget] = Child("COMBOBOX", "", Native.CbsDropDownList | Native.WsVScroll | Native.WsTabStop, S(X[3]), y, S(W[3]), S(300), id + ColTarget);
-            r.H[ColSecs] = Child("EDIT", "", Native.EsNumber | Native.EsCenter | Native.WsTabStop | Native.WsBorder, S(X[4]), y + S(1), S(W[4]), S(24), id + ColSecs);
-            r.H[ColOn] = Child("BUTTON", "เปิด", Native.BsAutoCheckBox | Native.WsTabStop, S(X[5]), y + S(2), S(W[5]), S(22), id + ColOn);
-            r.H[ColStatus] = Child("STATIC", "", Native.SsLeft | Native.SsNoPrefix | Native.SsEndEllipsis, S(X[6]), y + S(5), S(W[6]), S(20), id + ColStatus);
-            r.H[ColDelete] = Child("BUTTON", "×", Native.BsPushButton | Native.WsTabStop, S(X[7]), y + S(1), S(W[7]), S(24), id + ColDelete);
-            foreach (int c in (int[])[ColChar, ColSkill, ColTarget]) Native.SendMessage(r.H[c], Native.CbSetMinVisible, 20, 0);
+            r.H[ColSecs] = Child("EDIT", "", Native.EsNumber | Native.EsCenter | Native.WsTabStop | Native.WsBorder, S(X[4]), y + S(1), S(W[4]), S(19), id + ColSecs);
+            r.H[ColOn] = Child("BUTTON", "", Native.BsAutoCheckBox | Native.WsTabStop, S(X[5]), y + S(2), S(W[5]), S(17), id + ColOn);
+            r.H[ColStatus] = Child("STATIC", "", Native.SsLeft | Native.SsNoPrefix | Native.SsEndEllipsis, S(X[6]), y + S(4), S(W[6]), S(16), id + ColStatus);
+            r.H[ColDelete] = Child("BUTTON", "×", Native.BsPushButton | Native.WsTabStop, S(X[7]), y + S(1), S(W[7]), S(19), id + ColDelete);
+            foreach (int c in (int[])[ColChar, ColSkill, ColTarget])
+            {
+                Native.SendMessage(r.H[c], Native.CbSetMinVisible, 20, 0);
+                Native.SendMessage(r.H[c], CbSetDroppedWidth, S(DropW[c]), 0);
+            }
             ui.Add(r);
             var set = engine.Row(i).Setting;
             updating = true;
@@ -123,7 +130,7 @@ sealed unsafe class MainWindow
             RefreshRow(i);
         }
         // ความสูงหน้าต่างตามจำนวนแถว
-        var rc = new Native.Rect { Right = S(ClientW), Bottom = S(Top + Math.Max(1, n) * RowH + 10) };
+        var rc = new Native.Rect { Right = S(ClientW), Bottom = S(Top + Math.Max(1, n) * RowH + 4) };
         Native.AdjustWindowRect(ref rc, Native.WsOverlapped | Native.WsCaption | Native.WsSysMenu | Native.WsMinimizeBox, false);
         Native.GetWindowRect(hwnd, out var cur);
         Native.MoveWindow(hwnd, cur.Left, cur.Top, rc.Right - rc.Left, rc.Bottom - rc.Top, true);
@@ -134,7 +141,7 @@ sealed unsafe class MainWindow
     {
         var online = engine.Online();
         string text = online.Count == 0 ? "ไม่เจอตัวละครที่ออนอยู่ (เปิดเกมจากโฟลเดอร์นี้แล้วเข้าเกม)"
-            : $"ออนอยู่ {online.Count} ตัว: {string.Join(", ", online.Select(s => s.Name))}";
+            : $"ออน {online.Count}: {string.Join(", ", online.Select(s => s.Name))}";
         Native.SetWindowText(info, text);
     }
 
@@ -158,7 +165,7 @@ sealed unsafe class MainWindow
                 skills = [.. st.Skills.Where(k => engine.Skills.Get(k.Key)?.At(k.Value) is { IsBuff: true })
                     .OrderBy(k => engine.Skills.Get(k.Key)!.Display, StringComparer.Ordinal).Select(k => k.Key)];
             SetCombo(r.H[ColSkill], ref r.Skills, skills, skills.IndexOf(set.Skill),
-                id => $"{engine.Skills.Get(id)!.Display}  Lv{st!.Skills[id]}{KindMark(engine.Skills.Get(id)!.At(st.Skills[id])!.Kind)}");
+                id => $"{engine.Skills.Get(id)!.Display} Lv{st!.Skills[id]}{KindMark(engine.Skills.Get(id)!.At(st.Skills[id])!.Kind)}");
 
             // เลเวล
             int have = st?.Skills.GetValueOrDefault(set.Skill) ?? 0;
@@ -177,14 +184,14 @@ sealed unsafe class MainWindow
         RefreshStatus(i);
     }
 
-    static string KindMark(TargetKind k) => k switch { TargetKind.Self => "  [ตัวเอง]", TargetKind.Ground => "  [วางพื้น]", _ => "" };
+    static string KindMark(TargetKind k) => k switch { TargetKind.Self => " [ตัว]", TargetKind.Ground => " [พื้น]", _ => "" };
 
     static string TargetLabel(GameState? st, string name)
     {
         if (name == Engine.SelfTarget) return SelfLabel;
         var u = st?.Units.FirstOrDefault(x => x.Name == name);
-        if (u is null || st!.Distance(u) > Engine.NearCells) return $"{name} (ไม่อยู่ใกล้)";
-        return u.Partner ? $"{name} [พาร์ทเนอร์] {st.Distance(u)} ช่อง" : $"{name} {st.Distance(u)} ช่อง";
+        if (u is null || st!.Distance(u) > Engine.NearCells) return $"{name} (ไกล)";
+        return u.Partner ? $"{name} [พ] {st.Distance(u)}" : $"{name} {st.Distance(u)}";
     }
 
     void SetCombo<T>(nint combo, ref List<T> current, List<T> items, int selected, Func<T, string> label)
@@ -209,8 +216,8 @@ sealed unsafe class MainWindow
     {
         var r = ui[i];
         var row = engine.Row(i);
-        string s = !row.Setting.On ? "ปิดอยู่" : row.Status.Length > 0 ? row.Status : "รอ";
-        if (row.Setting.On && row.Setting.Character.Length > 0 && engine.Find(row.Setting.Character) is null) s = $"ออฟไลน์: {row.Setting.Character}";
+        string s = !row.Setting.On ? "ปิด" : row.Status.Length > 0 ? row.Status : "รอ";
+        if (row.Setting.On && row.Setting.Character.Length > 0 && engine.Find(row.Setting.Character) is null) s = "ออฟไลน์";
         if (s != r.Status) { r.Status = s; Native.SetWindowText(r.H[ColStatus], s); }
     }
 

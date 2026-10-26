@@ -131,7 +131,7 @@ sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows,
         if (before is null) return false;
         if (before.Value.Busy)
         {
-            row.Status = "รอคิว: ตัวละครกำลังร่าย / เล็งอยู่";
+            row.Status = "รอคิว (ยังร่ายอยู่)";
             clock.Sleep(Poll);
             return true;
         }
@@ -162,20 +162,20 @@ sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows,
             clock.Sleep(Poll);
             waited += Poll;
         }
-        if (outcome == CastOutcome.Failed) { Failed(row, "เกมไม่รับ: คูลดาวน์ / MP / นั่งอยู่ ฯลฯ", secs); return true; }
+        if (outcome == CastOutcome.Failed) { Failed(row, "(คูลดาวน์/MP/นั่ง)", secs); return true; }
 
         // สำเร็จ: นับรอบใหม่จากเวลาที่ร่าย แล้วรอร่ายเสร็จก่อนแถวต่อไป
         row.Next = row.QueueKey = start.AddSeconds(secs);
         row.Fails = 0;
         row.NotBefore = DateTime.MinValue;
-        row.Status = $"กำลังร่าย ({start:HH:mm:ss})";
+        row.Status = "กำลังร่าย";
         for (int t = 0; t < MaxCastWait; t += Poll)
         {
             var c = client.ReadCast();
             if (c is null || !c.Value.Busy) break;
             clock.Sleep(Poll);
         }
-        row.Status = $"ใช้แล้ว {start:HH:mm:ss} → ต่อไป {row.Next:HH:mm:ss}";
+        row.Status = $"✓ {start:HH:mm:ss} → {row.Next:HH:mm:ss}";
         return true;
     }
 
@@ -185,7 +185,7 @@ sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows,
         int delay = Math.Min(secs, 2 << Math.Min(row.Fails - 1, 10));
         row.QueueKey = clock.Now;
         row.NotBefore = clock.Now.AddSeconds(delay);
-        row.Status = $"ไม่สำเร็จ ต่อคิว ลองใหม่ {row.NotBefore:HH:mm:ss} ({why})";
+        row.Status = $"✗ ลองใหม่ {row.NotBefore:HH:mm:ss} {why}";
     }
 }
 
@@ -375,7 +375,7 @@ sealed class Engine : IDisposable
         if (set.Target != SelfTarget)
         {
             var u = st.Units.FirstOrDefault(x => x.Name == set.Target);
-            if (u is null || st.Distance(u) > NearCells) { why = $"ข้าม: {set.Target} ไม่อยู่ใกล้"; return null; }
+            if (u is null || st.Distance(u) > NearCells) { why = $"ข้าม: {set.Target} ไกล"; return null; }
             (actor, cx, cy) = (u.Id, u.CellX, u.CellY);
         }
         return (level, info.Kind == TargetKind.Ground ? CastTarget.OnCell(cx, cy) : CastTarget.OnActor(actor));

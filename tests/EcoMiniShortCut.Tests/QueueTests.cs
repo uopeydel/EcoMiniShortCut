@@ -84,7 +84,7 @@ public class QueueTests
         Assert.InRange(sec[3].Item2, 15.0, 15.1);
         // ไม่มีการร่ายทับกัน: แต่ละครั้งเริ่มหลังครั้งก่อนเสร็จ (1 วินาที)
         for (int i = 1; i < game.Casts.Count; i++) Assert.True((game.Casts[i].At - game.Casts[i - 1].At).TotalMilliseconds >= 1000);
-        Assert.StartsWith("ใช้แล้ว", b.Status);
+        Assert.StartsWith("✓ ", b.Status);
     }
 
     [Fact]
@@ -98,7 +98,7 @@ public class QueueTests
         var q = new ClientQueue(game, () => [a, b], Table(), clock);
 
         Assert.True(q.Step()); // a: เกมไม่รับ -> ต่อคิว
-        Assert.StartsWith("ไม่สำเร็จ ต่อคิว ลองใหม่ 12:00:02", a.Status);
+        Assert.StartsWith("✗ ลองใหม่ 12:00:02", a.Status);
         Assert.Empty(game.Casts);
         RunUntil(q, clock, T0.AddSeconds(12));
 

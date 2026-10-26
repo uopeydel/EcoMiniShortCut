@@ -117,7 +117,7 @@ public class LogicTests
         var t = Table();
         Assert.Equal((3, CastTarget.OnActor(2692)), Engine.Plan(State(false, near, far), new RowSetting { Skill = 3075, Level = 3, Target = "HelperI" }, t, out _));
         Assert.Null(Engine.Plan(State(false, near, far), new RowSetting { Skill = 3075, Target = "HelperX" }, t, out var why));
-        Assert.Contains("ไม่อยู่ใกล้", why);
+        Assert.Contains("ไกล", why);
         Assert.Null(Engine.Plan(State(false, near), new RowSetting { Skill = 3075, Target = "Nobody" }, t, out _));
         // ตัวเอง = เลขตัวเรา
         Assert.Equal((5, CastTarget.OnActor(119)), Engine.Plan(State(), new RowSetting { Skill = 3075, Target = Engine.SelfTarget }, t, out _));
