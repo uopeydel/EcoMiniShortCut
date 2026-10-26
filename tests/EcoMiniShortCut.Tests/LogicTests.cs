@@ -78,7 +78,10 @@ public class LogicTests
         (3075, "Holy Weapon", 1, TargetKind.Actor, 0x62, true),
         (3075, "Holy Weapon", 5, TargetKind.Actor, 0x62, true),
         (3434, "Gospel", 5, TargetKind.Ground, 0x62, true),
-        (3001, "Fire Bolt", 5, TargetKind.Actor, 0x30, true)), new Dictionary<string, string> { ["Cardinal"] = "Cardinal", ["Gospel"] = "ゴスペル" });
+        (3001, "Fire Bolt", 5, TargetKind.Actor, 0x30, true),
+        (3084, "Curse", 5, TargetKind.Actor, 0x32, true),
+        (3046, "Poison Swamp", 5, TargetKind.Ground, 0x32, true),
+        (2142, "Poison Mist", 5, TargetKind.Self, 0x814, true)), new Dictionary<string, string> { ["Cardinal"] = "Cardinal", ["Gospel"] = "ゴスペル" });
 
     [Fact]
     public void BuffsAreActiveNonAttackSelfOrSupport()
@@ -135,9 +138,66 @@ public class LogicTests
     public void PlanRefusesPassiveAndMissing()
     {
         Assert.Null(Engine.Plan(State(), new RowSetting { Skill = 101 }, Table(), out var why));
-        Assert.Equal("ไม่ใช่สกิลบัฟ", why);
+        Assert.Equal("ใช้สกิลนี้ไม่ได้ (ติดตัว)", why);
         Assert.Null(Engine.Plan(State(), new RowSetting { Skill = 3001 }, Table(), out why));
         Assert.Equal("ตัวละครนี้ไม่มีสกิลนี้", why);
+    }
+
+    static GameState Fighter(params Unit[] monsters) => new()
+    {
+        ProcessId = 1, Name = "Carldy", OwnId = 119, Map = 1, CellX = 10, CellY = 10,
+        Skills = new() { [3084] = 5, [3046] = 5, [2142] = 5 }, Units = [], Monsters = [.. monsters],
+        SkillState = 0, AimMode = 0, WalkCast = 0,
+    };
+
+    static Unit Mob(int id, int x, int y) => new(id, $"#{id}", false, 0, 0, x, y);
+
+    [Fact]
+    public void AttackAndCurseAreOffense()
+    {
+        var t = Table();
+        Assert.True(t.Get(3001)!.At(5)!.IsOffense);
+        Assert.True(t.Get(3084)!.At(5)!.IsOffense);  // คำสาป = ธงโจมตี
+        Assert.True(t.Get(3084)!.At(5)!.IsUsable);
+        Assert.False(t.Get(3075)!.At(5)!.IsOffense);
+        Assert.False(t.Get(101)!.At(5)!.IsUsable);
+    }
+
+    [Fact]
+    public void PlanAttackPicksNearestMonsterWithinFive()
+    {
+        var t = Table();
+        var st = Fighter(Mob(500, 14, 10), Mob(501, 12, 11), Mob(502, 16, 10));
+        // เป้า = ตัวใกล้สุด (ไม่สนชื่อเป้าที่ตั้งไว้)
+        Assert.Equal((5, CastTarget.OnActor(501)), Engine.Plan(st, new RowSetting { Skill = 3084, Target = "HelperI" }, t, out _));
+        // วางพื้น = ช่องของตัวใกล้สุด
+        Assert.Equal((5, CastTarget.OnCell(12, 11)), Engine.Plan(st, new RowSetting { Skill = 3046 }, t, out _));
+        // ออกเลย = ไม่ต้องมีเป้า
+        Assert.Equal((5, CastTarget.Self), Engine.Plan(Fighter(), new RowSetting { Skill = 2142 }, t, out _));
+        // ไกลเกิน 5 ช่อง = ข้าม (ไม่เดินเข้าไป)
+        Assert.Null(Engine.Plan(Fighter(Mob(502, 16, 10)), new RowSetting { Skill = 3084 }, t, out var why));
+        Assert.Equal("ข้าม: ไม่มีมอนใกล้", why);
+        Assert.Null(Engine.Plan(Fighter(Mob(502, 16, 10)), new RowSetting { Skill = 3046 }, t, out _));
+    }
+
+    [Fact]
+    public void AttackReachIsSkillRangeUpToFive()
+    {
+        Assert.Equal(1, Engine.AttackReach(new SkillLevel(1, TargetKind.Actor, 1, 0x34, 0, 0)));
+        Assert.Equal(5, Engine.AttackReach(new SkillLevel(1, TargetKind.Actor, 8, 0x32, 0, 0)));
+        Assert.Equal(1, Engine.AttackReach(new SkillLevel(1, TargetKind.Actor, 0, 0x32, 0, 0)));
+        // ระยะสกิล 1 = มอนห่าง 2 ช่องไม่ยิง
+        Assert.Null(Engine.NearestMonster(Fighter(Mob(500, 12, 10)), 1));
+    }
+
+    [Fact]
+    public void NearestTieIsRandom()
+    {
+        var st = Fighter(Mob(500, 11, 10), Mob(501, 9, 10), Mob(502, 10, 13));
+        var seen = new HashSet<int>();
+        var rnd = new Random(1);
+        for (int i = 0; i < 50; i++) seen.Add(Engine.NearestMonster(st, 5, rnd)!.Id);
+        Assert.Equal([500, 501], seen.Order());
     }
 
     [Fact]

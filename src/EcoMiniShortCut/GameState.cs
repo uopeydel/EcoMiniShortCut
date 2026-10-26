@@ -66,6 +66,8 @@ sealed class GameState
     public required Dictionary<int, int> Skills { get; init; }
     /// <summary>ผู้เล่น (ไม่รวมตัวเรา) + พาร์ทเนอร์ ที่เกมรู้จัก</summary>
     public required List<Unit> Units { get; init; }
+    /// <summary>มอนสเตอร์ที่เกมรู้จัก (ชื่อ = "#เลข"; มอนสเตอร์ไม่มีชื่อที่ +0x118D4)</summary>
+    public List<Unit> Monsters { get; init; } = [];
     /// <summary>สถานะสกิลของตัวเรา (0 = ว่าง)</summary>
     public required int SkillState { get; init; }
     public required int AimMode { get; init; }
@@ -128,11 +130,14 @@ static class GameReader
                 if (id != ownId && TryUnit(m, id, actor, false, gw, gh) is { } u) units.Add(u);
             foreach (var (id, actor) in MapEntries(m, world + Addr.WorldPartners, 2000))
                 if (TryUnit(m, id, actor, true, gw, gh) is { } u) units.Add(u);
+            var monsters = new List<Unit>();
+            foreach (var (id, actor) in MapEntries(m, world + Addr.WorldMonsters, 2000))
+                if (TryMonster(m, id, actor, gw, gh) is { } u) monsters.Add(u);
 
             return new GameState
             {
                 ProcessId = m.ProcessId, Name = name, OwnId = ownId, Map = m.U32(m.Va(Addr.MapId)), CellX = cx, CellY = cy,
-                Skills = ReadSkills(m, own), Units = units,
+                Skills = ReadSkills(m, own), Units = units, Monsters = monsters,
                 SkillState = (int)m.U32(own + Addr.ActorSkillState), AimMode = (int)m.U32(m.Va(Addr.AimMode)), WalkCast = (int)m.U32(m.Va(Addr.WalkCast)),
             };
         }
@@ -147,6 +152,14 @@ static class GameReader
         var (x, z) = ReadPos(m, actor);
         var (cx, cy) = Cells.FromPosition(x, z, gw, gh);
         return new Unit(id, name, partner, x, z, cx, cy);
+    }
+
+    static Unit? TryMonster(GameMemory m, int id, uint actor, int gw, int gh)
+    {
+        if (id <= 0 || actor == 0 || m.Read(actor + Addr.ActorValid, 1)[0] != 1) return null;
+        var (x, z) = ReadPos(m, actor);
+        var (cx, cy) = Cells.FromPosition(x, z, gw, gh);
+        return new Unit(id, $"#{id}", false, x, z, cx, cy);
     }
 
     static (float X, float Z) ReadPos(GameMemory m, uint actor)

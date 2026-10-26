@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 namespace EcoMiniShortCut;
 
 /// <summary>
-/// หน้าต่างหลัก (Win32 ล้วน): แต่ละแถว = ตัวละครต้นทาง | สกิลบัฟ | เลเวล | เป้าหมาย (ไม่เกิน 5 ช่อง) | ทุกกี่วินาที | เปิด | สถานะ | ลบ.
+/// หน้าต่างหลัก (Win32 ล้วน): แต่ละแถว = ตัวละครต้นทาง | สกิล (บัฟ / โจมตี / คำสาป) | เลเวล | เป้าหมาย (ไม่เกิน 5 ช่อง) | ทุกกี่วินาที | เปิด | สถานะ | ลบ.
 /// รายการตัวละคร / เป้าหมาย อัปเดตทุก 3 วินาที
 /// </summary>
 sealed unsafe class MainWindow
@@ -28,7 +28,7 @@ sealed unsafe class MainWindow
     static readonly int[] X = [6, 110, 274, 304, 418, 456, 476, 632];
     static readonly int[] W = [100, 160, 26, 110, 34, 16, 152, 20];
     static readonly int[] DropW = [160, 300, 0, 200, 0, 0, 0, 0];
-    static readonly string[] Head = ["ตัวละคร", "สกิลบัฟ", "Lv", "เป้าหมาย ≤5 ช่อง", "ทุก วิ", "", "สถานะ", ""];
+    static readonly string[] Head = ["ตัวละคร", "สกิล (บัฟ / ตี / คำสาป)", "Lv", "เป้าหมาย ≤5 ช่อง", "ทุก วิ", "", "สถานะ", ""];
     const int Top = 42, RowH = 24, ClientW = 658;
     const uint CbSetDroppedWidth = 0x0160;
 
@@ -159,13 +159,14 @@ sealed unsafe class MainWindow
             var chars = engine.Online().Select(s => s.Name).ToList();
             SetCombo(r.H[ColChar], ref r.Chars, chars, chars.IndexOf(set.Character), x => x);
 
-            // สกิลบัฟที่ตัวละครนี้เรียนแล้ว
+            // สกิลบัฟ แล้วตามด้วยสกิลโจมตี / คำสาป ที่ตัวละครนี้เรียนแล้ว
             var skills = new List<int>();
             if (st is not null)
-                skills = [.. st.Skills.Where(k => engine.Skills.Get(k.Key)?.At(k.Value) is { IsBuff: true })
-                    .OrderBy(k => engine.Skills.Get(k.Key)!.Display, StringComparer.Ordinal).Select(k => k.Key)];
+                skills = [.. st.Skills.Where(k => engine.Skills.Get(k.Key)?.At(k.Value) is { IsUsable: true })
+                    .OrderBy(k => engine.Skills.Get(k.Key)!.At(k.Value)!.IsOffense)
+                    .ThenBy(k => engine.Skills.Get(k.Key)!.Display, StringComparer.Ordinal).Select(k => k.Key)];
             SetCombo(r.H[ColSkill], ref r.Skills, skills, skills.IndexOf(set.Skill),
-                id => $"{engine.Skills.Get(id)!.Display} Lv{st!.Skills[id]}{KindMark(engine.Skills.Get(id)!.At(st.Skills[id])!.Kind)}");
+                id => $"{engine.Skills.Get(id)!.Display} Lv{st!.Skills[id]}{KindMark(engine.Skills.Get(id)!.At(st.Skills[id])!)}");
 
             // เลเวล
             int have = st?.Skills.GetValueOrDefault(set.Skill) ?? 0;
@@ -173,18 +174,45 @@ sealed unsafe class MainWindow
             if (Native.Text(r.H[ColLevel]) != lv && Native.GetFocus() != r.H[ColLevel]) Native.SetWindowText(r.H[ColLevel], lv);
 
             // เป้าหมาย: ตัวเอง + ผู้เล่น / พาร์ทเนอร์ในระยะ 5 ช่อง (สกิลใช้กับตัวเอง = ตัวเองอย่างเดียว)
-            var kind = st is not null && have > 0 ? engine.Skills.Get(set.Skill)?.At(have)?.Kind : null;
-            var targets = new List<string> { Engine.SelfTarget };
-            if (kind is not TargetKind.Self && st is not null)
-                targets.AddRange(st.Units.Where(u => st.Distance(u) <= Engine.NearCells).OrderBy(u => u.Partner).ThenBy(u => st.Distance(u)).Select(u => u.Name).Distinct());
-            if (set.Target != Engine.SelfTarget && !targets.Contains(set.Target) && kind is not TargetKind.Self) targets.Add(set.Target);
-            SetCombo(r.H[ColTarget], ref r.Targets, targets, targets.IndexOf(kind is TargetKind.Self ? Engine.SelfTarget : set.Target), name => TargetLabel(st, name));
+            var info = st is not null && have > 0 ? engine.Skills.Get(set.Skill)?.At(have) : null;
+            var kind = info?.Kind;
+            if (info is { IsOffense: true })
+            {
+                // โจมตี / คำสาป: เป้าเลือกเอง (มอนใกล้สุด) หรือกดแล้วออกเลย
+                var only = new List<string> { Engine.SelfTarget };
+                SetCombo(r.H[ColTarget], ref r.Targets, only, 0, _ => OffenseLabel(st!, info));
+            }
+            else
+            {
+                var targets = new List<string> { Engine.SelfTarget };
+                if (kind is not TargetKind.Self && st is not null)
+                    targets.AddRange(st.Units.Where(u => st.Distance(u) <= Engine.NearCells).OrderBy(u => u.Partner).ThenBy(u => st.Distance(u)).Select(u => u.Name).Distinct());
+                if (set.Target != Engine.SelfTarget && !targets.Contains(set.Target) && kind is not TargetKind.Self) targets.Add(set.Target);
+                SetCombo(r.H[ColTarget], ref r.Targets, targets, targets.IndexOf(kind is TargetKind.Self ? Engine.SelfTarget : set.Target), name => TargetLabel(st, name));
+            }
         }
         finally { updating = false; }
         RefreshStatus(i);
     }
 
-    static string KindMark(TargetKind k) => k switch { TargetKind.Self => " [ตัว]", TargetKind.Ground => " [พื้น]", _ => "" };
+    static string KindMark(SkillLevel l) => (l.IsOffense, l.Kind) switch
+    {
+        (true, TargetKind.Self) => " [ตี·ออกเลย]",
+        (true, TargetKind.Ground) => " [ตี·พื้น]",
+        (true, _) => " [ตี]",
+        (_, TargetKind.Self) => " [ตัว]",
+        (_, TargetKind.Ground) => " [พื้น]",
+        _ => "",
+    };
+
+    /// <summary>ป้ายเป้าของสกิลโจมตี: ออกเลย / มอนใกล้สุดในระยะ (+ ระยะของตัวที่ใกล้สุดตอนนี้)</summary>
+    static string OffenseLabel(GameState st, SkillLevel info)
+    {
+        if (info.Kind == TargetKind.Self) return "(ออกเลย)";
+        int reach = Engine.AttackReach(info);
+        var near = st.Monsters.Where(u => st.Distance(u) <= reach).Select(st.Distance).DefaultIfEmpty(-1).Min();
+        return near < 0 ? $"มอนใกล้สุด ≤{reach} (ไม่มี)" : $"มอนใกล้สุด ≤{reach} ({near})";
+    }
 
     static string TargetLabel(GameState? st, string name)
     {

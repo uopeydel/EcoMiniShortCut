@@ -357,10 +357,12 @@ sealed class Engine : IDisposable
     }
 
     /// <summary>
-    /// ตัดสินว่าจะร่ายอย่างไร (null = ข้าม, เหตุผลใน why): มีสกิล, เป็นบัฟ, เป้าอยู่ใน 5 ช่อง.
+    /// ตัดสินว่าจะร่ายอย่างไร (null = ข้าม, เหตุผลใน why): มีสกิล, เป็นบัฟ / โจมตี / คำสาป, เป้าอยู่ใน 5 ช่อง.
     /// เลือกเป้า = ใส่ยูนิต; วางพื้น = ช่องที่ยูนิตยืน; ใช้กับตัวเอง = กดเลย. (ว่างหรือไม่ = ClientQueue รอเอง)
+    /// โจมตี / คำสาป (ผู้ใช้ 2026-10-26): ไม่เดิน; เป้า = มอนใกล้สุดในระยะสกิล ≤ 5 ช่อง (เท่ากัน = สุ่ม), วางพื้น = ช่องของมอนนั้น,
+    /// ออกเลย = กดเลย. ไม่มีมอนใกล้ = ข้ามรอบ
     /// </summary>
-    internal static (int Level, CastTarget Target)? Plan(GameState st, RowSetting set, SkillTable table, out string why)
+    internal static (int Level, CastTarget Target)? Plan(GameState st, RowSetting set, SkillTable table, out string why, Random? random = null)
     {
         why = "";
         if (set.Skill == 0) { why = "ยังไม่เลือกสกิล"; return null; }
@@ -368,8 +370,15 @@ sealed class Engine : IDisposable
         if (have <= 0) { why = "ตัวละครนี้ไม่มีสกิลนี้"; return null; }
         int level = set.Level <= 0 ? have : Math.Min(set.Level, have);
         var info = table.Get(set.Skill)?.At(level);
-        if (info is null || !info.IsBuff) { why = "ไม่ใช่สกิลบัฟ"; return null; }
+        if (info is null || !info.IsUsable) { why = "ใช้สกิลนี้ไม่ได้ (ติดตัว)"; return null; }
         if (info.Kind == TargetKind.Self) return (level, CastTarget.Self);
+        if (info.IsOffense)
+        {
+            // โจมตี / คำสาป: มอนสเตอร์ที่ใกล้ที่สุด ในระยะสกิลและไม่เกิน 5 ช่อง (ไกลกว่าระยะสกิล client จะเดินเข้าไป: ไม่เอา)
+            var m = NearestMonster(st, AttackReach(info), random);
+            if (m is null) { why = "ข้าม: ไม่มีมอนใกล้"; return null; }
+            return (level, info.Kind == TargetKind.Ground ? CastTarget.OnCell(m.CellX, m.CellY) : CastTarget.OnActor(m.Id));
+        }
 
         int actor = st.OwnId, cx = st.CellX, cy = st.CellY;
         if (set.Target != SelfTarget)
@@ -379,6 +388,19 @@ sealed class Engine : IDisposable
             (actor, cx, cy) = (u.Id, u.CellX, u.CellY);
         }
         return (level, info.Kind == TargetKind.Ground ? CastTarget.OnCell(cx, cy) : CastTarget.OnActor(actor));
+    }
+
+    /// <summary>ระยะที่ยิงสกิลโจมตีได้โดยไม่เดิน: ระยะสกิล (byte 0x28E, อย่างน้อย 1) แต่ไม่เกิน 5 ช่อง</summary>
+    internal static int AttackReach(SkillLevel info) => Math.Clamp(info.Range, 1, NearCells);
+
+    /// <summary>มอนสเตอร์ที่ใกล้ที่สุดในระยะ (ใกล้เท่ากันหลายตัว = สุ่มหนึ่งตัว)</summary>
+    internal static Unit? NearestMonster(GameState st, int reach, Random? random = null)
+    {
+        var near = st.Monsters.Where(u => st.Distance(u) <= reach).ToList();
+        if (near.Count == 0) return null;
+        int best = near.Min(st.Distance);
+        var top = near.Where(u => st.Distance(u) == best).ToList();
+        return top[(random ?? Random.Shared).Next(top.Count)];
     }
 
     public void Dispose()

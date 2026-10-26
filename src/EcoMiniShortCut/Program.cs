@@ -63,10 +63,12 @@ static class Program
                     {
                         var info = engine.Skills.Get(id);
                         var l = info?.At(lv);
-                        if (l is { IsBuff: true }) Console.WriteLine($"  buff {id} {info!.Display} Lv{lv} kind {l.Kind} range {l.Range} flags 0x{l.UseFlags:X}");
+                        if (l is { IsUsable: true }) Console.WriteLine($"  {(l.IsOffense ? "attack" : "buff")} {id} {info!.Display} Lv{lv} kind {l.Kind} range {l.Range} flags 0x{l.UseFlags:X}");
                     }
                     foreach (var u in st.Units.OrderBy(u => st.Distance(u)))
                         Console.WriteLine($"  unit {u.Id} {u.Name}{(u.Partner ? " [partner]" : "")} cell {u.CellX},{u.CellY} dist {st.Distance(u)}");
+                    foreach (var u in st.Monsters.OrderBy(u => st.Distance(u)).Take(20))
+                        Console.WriteLine($"  monster {u.Id} cell {u.CellX},{u.CellY} dist {st.Distance(u)}");
                 }
                 return 0;
             case "--cast" when args.Length >= 3:

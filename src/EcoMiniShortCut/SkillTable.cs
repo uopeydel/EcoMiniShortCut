@@ -31,6 +31,14 @@ sealed record SkillLevel(int Level, TargetKind Kind, int Range, int UseFlags, in
     /// สกิลบัฟ: ใช้ได้ (ไม่ใช่ติดตัว), ไม่ใช่สกิลโจมตี และ (ใช้กับตัวเองกดแล้วได้ผลเลย หรือเป็นสกิลช่วยที่เลือกเป้า / วางพื้น)
     /// </summary>
     public bool IsBuff => Active && !IsAttack && Kind != TargetKind.None && (Kind == TargetKind.Self || IsSupport);
+
+    /// <summary>
+    /// สกิลโจมตี / คำสาป (ผู้ใช้ 2026-10-26): ใช้ได้และมีธงโจมตี. คำสาป (Curse, Magic Sleep, Mystic Slow ...) มีธง 0x10 เหมือนสกิลตี
+    /// </summary>
+    public bool IsOffense => Active && IsAttack && Kind != TargetKind.None;
+
+    /// <summary>เลือกในแถวได้: บัฟ หรือ โจมตี / คำสาป</summary>
+    public bool IsUsable => IsBuff || IsOffense;
 }
 
 /// <summary>สกิลหนึ่งตัว (ทุกเลเวล)</summary>
