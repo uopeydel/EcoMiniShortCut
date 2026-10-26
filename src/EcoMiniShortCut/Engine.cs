@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -26,13 +27,177 @@ sealed class Settings
 [JsonSerializable(typeof(Settings))]
 partial class SettingsJson : JsonSerializerContext;
 
-/// <summary>เกมที่เปิดอยู่หนึ่งตัว</summary>
-sealed class GameSession(GameMemory memory) : IDisposable
+/// <summary>สถานะการทำงานของแถว (ไม่บันทึก)</summary>
+sealed class RowState(RowSetting setting)
+{
+    public RowSetting Setting { get; } = setting;
+    /// <summary>ถึงเวลาใช้ครั้งต่อไป (ร่ายสำเร็จ = เวลาที่สั่งร่าย + วินาทีที่ตั้ง)</summary>
+    public DateTime Next { get; set; } = DateTime.MinValue;
+    /// <summary>ลำดับในคิว: เวลาที่เข้าคิว (ถึงเวลา = Next; ร่ายไม่สำเร็จ = เวลาที่ไม่สำเร็จ = ไปต่อท้ายคิว)</summary>
+    public DateTime QueueKey { get; set; } = DateTime.MinValue;
+    /// <summary>ไม่สำเร็จแล้วรอก่อนลองใหม่ถึงเวลานี้</summary>
+    public DateTime NotBefore { get; set; } = DateTime.MinValue;
+    /// <summary>ไม่สำเร็จติดกันกี่ครั้ง (ไว้เว้นระยะลองใหม่ให้ห่างขึ้น)</summary>
+    public int Fails { get; set; }
+    public string Status { get; set; } = "";
+
+    public void Reset() { Next = QueueKey = NotBefore = DateTime.MinValue; Fails = 0; Status = ""; }
+}
+
+/// <summary>เวลา (แยกไว้ให้ test เลื่อนเวลาเองได้)</summary>
+interface IClock
+{
+    DateTime Now { get; }
+    void Sleep(int ms);
+}
+
+sealed class SystemClock : IClock
+{
+    public static SystemClock Instance { get; } = new();
+    public DateTime Now => DateTime.Now;
+    public void Sleep(int ms) => Thread.Sleep(ms);
+}
+
+/// <summary>เกมหนึ่งตัวในมุมของคิว (แยกไว้ให้ test ใช้เกมปลอมได้)</summary>
+interface IGameClient
+{
+    GameState? ReadState();
+    CastState? ReadCast();
+    CastResult Cast(int skill, int level, CastTarget target);
+}
+
+/// <summary>ผลของการร่ายที่ดูจากหน่วยความจำหลังสั่ง</summary>
+enum CastOutcome { Pending, Success, Failed }
+
+/// <summary>
+/// ตัดสินว่าเซิร์ฟรับการร่ายไหม จากสถานะที่อ่านซ้ำทุก ~20 ms หลังสั่ง (eco.exe):
+/// - สำเร็จ: 0x1389 ผล 0 -> FUN_008BF1A0 ตั้งสถานะ 3 + แถบร่าย (FUN_009011A0: เวลาร่าย +0x124E8, เวลาที่ผ่าน +0x124EC เริ่มใหม่แล้วเพิ่มทุกเฟรม),
+///   แล้วตอนท่าสกิลออก = สถานะ 5
+/// - ไม่สำเร็จ (คูลดาวน์ / MP / ...): 0x1389 ผลติดลบ -> FUN_00868600 ตั้งสถานะกลับเป็น 0; หรือ client ไม่ยอมกดเลย (นั่ง / ขี่ / สถานะอื่น) = สถานะไม่เปลี่ยน
+/// - ไม่รู้ผลใน 3 วินาทีแต่ยังไม่ว่าง = ถือว่าเกมรับ (กันร่ายซ้ำ)
+/// </summary>
+sealed class CastJudge(CastState before)
+{
+    public const int Timeout = 3000;
+    int lastElapsed = before.CastElapsed;
+
+    public CastOutcome Feed(CastState s, long ms)
+    {
+        if (s.State == 5) return CastOutcome.Success;
+        if (s.State is 3 or 4 && s.CastMs > 0 && (s.CastMs != before.CastMs || s.CastElapsed != lastElapsed)) return CastOutcome.Success;
+        lastElapsed = s.CastElapsed;
+        if (!s.Busy) return CastOutcome.Failed;
+        return ms >= Timeout ? CastOutcome.Success : CastOutcome.Pending;
+    }
+}
+
+/// <summary>
+/// คิวของเกมหนึ่งตัว (ผู้ใช้ 2026-10-26): แต่ละจอมี thread ของตัวเอง = จอต่างกันร่ายพร้อมกันได้.
+/// ในจอเดียวกัน แถวที่ถึงเวลาเข้าคิวตามเวลา (เท่ากัน = ตามลำดับแถว): ตัวละครยังร่าย / เล็งอยู่ = รอ; ร่ายสำเร็จ = รอจนร่ายเสร็จแล้วค่อยตัวต่อไป,
+/// นับรอบใหม่จากเวลาที่ร่ายจริง; ร่ายไม่สำเร็จ (คูลดาวน์ ฯลฯ) = ไปต่อท้ายคิว ลองใหม่ (เว้น 2, 4, 8 ... วินาที ไม่เกินรอบของแถว)
+/// </summary>
+sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows, SkillTable skills, IClock clock)
+{
+    /// <summary>ร่ายเสร็จช้าสุดเท่านี้ (ไม่ว่างเกินนี้ = เลิกรอ)</summary>
+    public const int MaxCastWait = 60_000;
+    public const int Poll = 20;
+
+    /// <summary>แถวที่ถึงคิวของตัวละครนี้ (null = ยังไม่มี)</summary>
+    internal static RowState? PickNext(IReadOnlyList<RowState> rows, string character, DateTime now)
+    {
+        RowState? best = null;
+        foreach (var r in rows)
+        {
+            if (!r.Setting.On || r.Setting.Character != character || r.Next > now || r.NotBefore > now) continue;
+            if (best is null || r.QueueKey < best.QueueKey) best = r; // เท่ากัน = แถวบนก่อน
+        }
+        return best;
+    }
+
+    /// <summary>ทำหนึ่งขั้น (false = ไม่มีงาน ให้พักก่อน)</summary>
+    public bool Step()
+    {
+        var now = clock.Now;
+        if (!rows().Any(r => r.Setting.On && r.Next <= now && r.NotBefore <= now)) return false; // ไม่มีแถวไหนถึงเวลา: ไม่ต้องอ่านเกม
+        var st = client.ReadState();
+        if (st is null) return false;
+        var row = PickNext(rows(), st.Name, clock.Now);
+        if (row is null) return false;
+        var set = row.Setting;
+        int secs = Math.Max(1, set.Seconds);
+
+        // รอจนตัวละครว่าง (ร่าย / เล็ง / เดินไปร่ายอยู่ ทั้งของเราและที่ผู้เล่นกดเอง)
+        var before = client.ReadCast();
+        if (before is null) return false;
+        if (before.Value.Busy)
+        {
+            row.Status = "รอคิว: ตัวละครกำลังร่าย / เล็งอยู่";
+            clock.Sleep(Poll);
+            return true;
+        }
+
+        var plan = Engine.Plan(st, set, skills, out string why);
+        if (plan is null)
+        {
+            // ข้ามรอบนี้ (เป้าไม่อยู่ใกล้ / ไม่มีสกิล): นับรอบใหม่
+            row.Next = row.QueueKey = clock.Now.AddSeconds(secs);
+            row.Status = $"{why} {clock.Now:HH:mm:ss}";
+            return true;
+        }
+
+        var start = clock.Now;
+        var res = client.Cast(set.Skill, plan.Value.Level, plan.Value.Target);
+        if (!res.Ok) { Failed(row, res.Text, secs); return true; }
+
+        // ดูผลจากหน่วยความจำ
+        var judge = new CastJudge(before.Value);
+        var outcome = CastOutcome.Pending;
+        long waited = 0;
+        while (outcome == CastOutcome.Pending)
+        {
+            var c = client.ReadCast();
+            if (c is null) { Failed(row, "ออกจากเกม", secs); return true; }
+            outcome = judge.Feed(c.Value, waited);
+            if (outcome != CastOutcome.Pending) break;
+            clock.Sleep(Poll);
+            waited += Poll;
+        }
+        if (outcome == CastOutcome.Failed) { Failed(row, "เกมไม่รับ: คูลดาวน์ / MP / นั่งอยู่ ฯลฯ", secs); return true; }
+
+        // สำเร็จ: นับรอบใหม่จากเวลาที่ร่าย แล้วรอร่ายเสร็จก่อนแถวต่อไป
+        row.Next = row.QueueKey = start.AddSeconds(secs);
+        row.Fails = 0;
+        row.NotBefore = DateTime.MinValue;
+        row.Status = $"กำลังร่าย ({start:HH:mm:ss})";
+        for (int t = 0; t < MaxCastWait; t += Poll)
+        {
+            var c = client.ReadCast();
+            if (c is null || !c.Value.Busy) break;
+            clock.Sleep(Poll);
+        }
+        row.Status = $"ใช้แล้ว {start:HH:mm:ss} → ต่อไป {row.Next:HH:mm:ss}";
+        return true;
+    }
+
+    void Failed(RowState row, string why, int secs)
+    {
+        row.Fails++;
+        int delay = Math.Min(secs, 2 << Math.Min(row.Fails - 1, 10));
+        row.QueueKey = clock.Now;
+        row.NotBefore = clock.Now.AddSeconds(delay);
+        row.Status = $"ไม่สำเร็จ ต่อคิว ลองใหม่ {row.NotBefore:HH:mm:ss} ({why})";
+    }
+}
+
+/// <summary>เกมที่เปิดอยู่หนึ่งตัว + thread คิวของมัน</summary>
+sealed class GameSession(GameMemory memory) : IGameClient, IDisposable
 {
     public GameMemory Memory { get; } = memory;
     public GameState? State { get; set; }
     GameHook? hook;
     string? hookError;
+    Thread? thread;
+    volatile bool stop;
 
     /// <summary>ช่องสั่งงาน (ติดตั้งครั้งแรกที่ใช้; ไม่ได้ = null + เหตุผล)</summary>
     public GameHook? Hook(out string why)
@@ -44,12 +209,36 @@ sealed class GameSession(GameMemory memory) : IDisposable
         return hook;
     }
 
-    public void Dispose() => Memory.Dispose();
+    public GameState? ReadState() => State = GameReader.Read(Memory);
+    public CastState? ReadCast() => GameReader.ReadCast(Memory);
+    public CastResult Cast(int skill, int level, CastTarget target) =>
+        Hook(out string why) is { } h ? h.Cast(skill, level, target) : new(false, why);
+
+    public void Start(ClientQueue queue)
+    {
+        thread = new Thread(() =>
+        {
+            while (!stop)
+            {
+                try { if (!queue.Step()) Thread.Sleep(100); }
+                catch (IOException) { Thread.Sleep(500); }
+            }
+            Memory.Dispose();
+        }) { IsBackground = true, Name = $"queue {Memory.ProcessId}" };
+        thread.Start();
+    }
+
+    public void Dispose()
+    {
+        stop = true;
+        if (thread is null) Memory.Dispose();
+        else thread.Join(3000);
+    }
 }
 
 /// <summary>
-/// ตัวทำงาน: หาเกมที่เปิดอยู่ (ทุก 3 วินาที), อ่านตัวละคร / สกิล / ยูนิตรอบตัว, และใช้บัฟตามแถวที่ตั้งไว้.
-/// กฎ (ผู้ใช้ 2026-10-25): เป้าต้องอยู่ในระยะ 5 ช่อง ไม่งั้นข้าม; ถึงเวลาแล้วตัวละครกำลังร่าย / เล็งอยู่ = ข้ามรอบนั้น (ถือว่าเวลาชนกัน)
+/// ตัวทำงาน: หาเกมที่เปิดอยู่ (ทุก 3 วินาที) แล้วให้แต่ละเกมมีคิวของตัวเอง (ClientQueue).
+/// เป้าต้องอยู่ในระยะ 5 ช่อง ไม่งั้นข้ามรอบนั้น (ผู้ใช้ 2026-10-25)
 /// </summary>
 sealed class Engine : IDisposable
 {
@@ -61,17 +250,9 @@ sealed class Engine : IDisposable
     readonly object gate = new();
     readonly Dictionary<int, GameSession> games = [];
     readonly List<RowState> rows = [];
-    Thread? worker;
-    volatile bool stop;
+    bool running;
 
     public SkillTable Skills { get; }
-
-    public sealed class RowState(RowSetting setting)
-    {
-        public RowSetting Setting { get; } = setting;
-        public DateTime Next { get; set; } = DateTime.MinValue;
-        public string Status { get; set; } = "";
-    }
 
     public Engine(string gameFolder, SkillTable skills, string settingsFile)
     {
@@ -99,42 +280,34 @@ sealed class Engine : IDisposable
 
     public int RowCount { get { lock (gate) return rows.Count; } }
     public RowState Row(int i) { lock (gate) return rows[i]; }
+    IReadOnlyList<RowState> Rows() { lock (gate) return [.. rows]; }
     public void AddRow() { lock (gate) rows.Add(new RowState(new RowSetting())); Save(); }
     public void RemoveRow(int i) { lock (gate) if (i >= 0 && i < rows.Count) rows.RemoveAt(i); Save(); }
 
-    /// <summary>แก้แถว (เปลี่ยนค่าแล้วนับเวลาใหม่: เปิดแถว = ใช้ทันทีรอบถัดไป)</summary>
+    /// <summary>แก้แถว: เปิดแถว / เปลี่ยนตัวละคร / สกิล = เริ่มใหม่ (ใช้ทันทีรอบถัดไป)</summary>
     public void Change(int i, Action<RowSetting> edit)
     {
         lock (gate)
         {
             if (i < 0 || i >= rows.Count) return;
-            bool wasOn = rows[i].Setting.On;
-            edit(rows[i].Setting);
-            if (rows[i].Setting.On && !wasOn) rows[i].Next = DateTime.MinValue;
-            if (!rows[i].Setting.On) rows[i].Status = "";
+            var s = rows[i].Setting;
+            var (on, ch, sk) = (s.On, s.Character, s.Skill);
+            edit(s);
+            if ((s.On && !on) || s.Character != ch || s.Skill != sk) rows[i].Reset();
+            if (!s.On) rows[i].Status = "";
         }
         Save();
     }
 
     // ---------------------------------------------------------------- games
 
-    /// <summary>ตัวละครที่ออนอยู่ (ชื่อ -> สถานะล่าสุด)</summary>
+    /// <summary>ตัวละครที่ออนอยู่</summary>
     public List<GameState> Online()
     {
         lock (gate) return [.. games.Values.Select(g => g.State).OfType<GameState>().OrderBy(s => s.Name, StringComparer.OrdinalIgnoreCase)];
     }
 
     public GameSession? Session(int pid) { lock (gate) return games.GetValueOrDefault(pid); }
-
-    /// <summary>อ่านสถานะของเกมนี้ใหม่ทันที</summary>
-    public GameState? ReadAgain(int pid)
-    {
-        var s = Session(pid);
-        if (s is null) return null;
-        var st = GameReader.Read(s.Memory);
-        lock (gate) s.State = st;
-        return st;
-    }
 
     public GameState? Find(string name)
     {
@@ -145,16 +318,17 @@ sealed class Engine : IDisposable
     public void Scan()
     {
         var alive = new HashSet<int>();
-        foreach (var p in System.Diagnostics.Process.GetProcessesByName("eco"))
-        {
+        foreach (var p in Process.GetProcessesByName("eco"))
             using (p) alive.Add(p.Id);
-        }
+        List<GameSession> gone;
         List<(int Pid, GameSession? S)> todo;
         lock (gate)
         {
-            foreach (var pid in games.Keys.Where(k => !alive.Contains(k)).ToList()) { games[pid].Dispose(); games.Remove(pid); }
+            gone = [.. games.Where(g => !alive.Contains(g.Key)).Select(g => g.Value)];
+            foreach (var pid in games.Keys.Where(k => !alive.Contains(k)).ToList()) games.Remove(pid);
             todo = [.. alive.Select(pid => (pid, games.GetValueOrDefault(pid)))];
         }
+        foreach (var g in gone) g.Dispose();
         foreach (var (pid, existing) in todo)
         {
             var s = existing;
@@ -165,66 +339,30 @@ sealed class Engine : IDisposable
                 // เฉพาะเกมในโฟลเดอร์เดียวกับโปรแกรมนี้
                 if (!string.Equals(Path.GetDirectoryName(m.ExePath), gameFolder.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) { m.Dispose(); continue; }
                 s = new GameSession(m);
-                lock (gate) games[pid] = s;
+                bool start;
+                lock (gate) { games[pid] = s; start = running; }
+                if (start) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance));
             }
             var st = GameReader.Read(s.Memory);
             lock (gate) s.State = st;
         }
     }
 
-    // ---------------------------------------------------------------- worker
-
+    /// <summary>เริ่มคิวของทุกเกม (เกมที่เจอทีหลังเริ่มเองตอน Scan)</summary>
     public void Start()
     {
-        worker = new Thread(Loop) { IsBackground = true, Name = "buff" };
-        worker.Start();
-    }
-
-    void Loop()
-    {
-        while (!stop)
-        {
-            Thread.Sleep(200);
-            List<RowState> due;
-            var now = DateTime.Now;
-            lock (gate) due = [.. rows.Where(r => r.Setting.On && r.Next <= now)];
-            foreach (var r in due)
-            {
-                if (stop) return;
-                RunRow(r);
-            }
-        }
-    }
-
-    /// <summary>ทำหนึ่งแถวที่ถึงเวลา (ผลอยู่ใน Status; ทั้งทำได้และข้าม = นับเวลาใหม่)</summary>
-    void RunRow(RowState r)
-    {
-        var set = r.Setting;
-        int secs = Math.Max(1, set.Seconds);
-        r.Next = DateTime.Now.AddSeconds(secs);
-        GameSession? s;
-        lock (gate) s = games.Values.FirstOrDefault(g => g.State?.Name == set.Character);
-        if (s is null) { r.Status = "ออฟไลน์"; return; }
-        // อ่านสถานะใหม่ตอนจะร่าย (ตำแหน่ง / กำลังร่าย ล่าสุด)
-        var st = GameReader.Read(s.Memory);
-        lock (gate) s.State = st;
-        if (st is null || st.Name != set.Character) { r.Status = "ออฟไลน์"; return; }
-        var plan = Plan(st, set, Skills, out string why);
-        if (plan is null) { r.Status = why; return; }
-        var hook = s.Hook(out string hookWhy);
-        if (hook is null) { r.Status = hookWhy; return; }
-        var res = hook.Cast(set.Skill, plan.Value.Level, plan.Value.Target);
-        r.Status = res.Ok ? $"ใช้แล้ว {DateTime.Now:HH:mm:ss}" : res.Text;
+        List<GameSession> list;
+        lock (gate) { running = true; list = [.. games.Values]; }
+        foreach (var s in list) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance));
     }
 
     /// <summary>
-    /// ตัดสินว่าจะร่ายอย่างไร (null = ข้าม, เหตุผลใน why): ต้องว่าง, มีสกิล, เป็นบัฟ, เป้าอยู่ใน 5 ช่อง.
-    /// เลือกเป้า = ใส่ยูนิต; วางพื้น = ช่องที่ยูนิตยืน; ใช้กับตัวเอง = กดเลย
+    /// ตัดสินว่าจะร่ายอย่างไร (null = ข้าม, เหตุผลใน why): มีสกิล, เป็นบัฟ, เป้าอยู่ใน 5 ช่อง.
+    /// เลือกเป้า = ใส่ยูนิต; วางพื้น = ช่องที่ยูนิตยืน; ใช้กับตัวเอง = กดเลย. (ว่างหรือไม่ = ClientQueue รอเอง)
     /// </summary>
     internal static (int Level, CastTarget Target)? Plan(GameState st, RowSetting set, SkillTable table, out string why)
     {
         why = "";
-        if (st.Busy) { why = $"ข้าม: กำลังร่าย / เล็งอยู่ {DateTime.Now:HH:mm:ss}"; return null; }
         if (set.Skill == 0) { why = "ยังไม่เลือกสกิล"; return null; }
         int have = st.Skills.GetValueOrDefault(set.Skill);
         if (have <= 0) { why = "ตัวละครนี้ไม่มีสกิลนี้"; return null; }
@@ -237,7 +375,7 @@ sealed class Engine : IDisposable
         if (set.Target != SelfTarget)
         {
             var u = st.Units.FirstOrDefault(x => x.Name == set.Target);
-            if (u is null || st.Distance(u) > NearCells) { why = $"ข้าม: {set.Target} ไม่อยู่ใกล้ {DateTime.Now:HH:mm:ss}"; return null; }
+            if (u is null || st.Distance(u) > NearCells) { why = $"ข้าม: {set.Target} ไม่อยู่ใกล้"; return null; }
             (actor, cx, cy) = (u.Id, u.CellX, u.CellY);
         }
         return (level, info.Kind == TargetKind.Ground ? CastTarget.OnCell(cx, cy) : CastTarget.OnActor(actor));
@@ -245,8 +383,8 @@ sealed class Engine : IDisposable
 
     public void Dispose()
     {
-        stop = true;
-        worker?.Join(3000);
-        lock (gate) { foreach (var g in games.Values) g.Dispose(); games.Clear(); }
+        List<GameSession> list;
+        lock (gate) { list = [.. games.Values]; games.Clear(); }
+        foreach (var g in list) g.Dispose();
     }
 }

@@ -76,14 +76,31 @@ static class Program
                 var set = new RowSetting { Character = args[1], Skill = int.Parse(args[2]), Level = args.Length > 3 ? int.Parse(args[3]) : 0, Target = args.Length > 4 ? args[4] : Engine.SelfTarget, On = true };
                 var plan = Engine.Plan(st, set, engine.Skills, out string why);
                 if (plan is null) { Console.WriteLine("skip: " + why); return 1; }
-                var s = engine.Session(st.ProcessId);
-                var hook = s?.Hook(out why);
-                if (hook is null) { Console.WriteLine("no hook: " + why); return 1; }
-                var res = hook.Cast(set.Skill, plan.Value.Level, plan.Value.Target);
+                var s = engine.Session(st.ProcessId)!;
+                var before = s.ReadCast();
+                Console.WriteLine($"before: {before}");
+                var res = s.Cast(set.Skill, plan.Value.Level, plan.Value.Target);
                 Console.WriteLine($"cast {set.Skill} Lv{plan.Value.Level} {plan.Value.Target}: {(res.Ok ? "ok" : res.Text)}");
-                Thread.Sleep(300);
-                var after = engine.ReadAgain(st.ProcessId);
-                Console.WriteLine($"after 300 ms: state {after?.SkillState} aim {after?.AimMode} walk-cast {after?.WalkCast}");
+                // timeline ของสถานะหลังสั่ง (ทุก ~15 ms, 6 วินาที): พิมพ์เฉพาะตอนค่าเปลี่ยน + ผลที่ CastJudge ตัดสิน
+                var t0 = System.Diagnostics.Stopwatch.StartNew();
+                CastState? last = null;
+                var judge = before is { } b ? new CastJudge(b) : null;
+                var verdict = CastOutcome.Pending;
+                while (t0.ElapsedMilliseconds < 6000)
+                {
+                    var c = s.ReadCast();
+                    if (c is { } cv && judge is not null && verdict == CastOutcome.Pending)
+                    {
+                        verdict = judge.Feed(cv, t0.ElapsedMilliseconds);
+                        if (verdict != CastOutcome.Pending) Console.WriteLine($"  {t0.ElapsedMilliseconds,5} ms: judge {verdict}");
+                    }
+                    if (c != last && (c is null || last is null || c.Value with { CastElapsed = 0 } != last.Value with { CastElapsed = 0 }))
+                    {
+                        Console.WriteLine($"  {t0.ElapsedMilliseconds,5} ms: {c}");
+                        last = c;
+                    }
+                    Thread.Sleep(15);
+                }
                 return res.Ok ? 0 : 1;
             }
             default:

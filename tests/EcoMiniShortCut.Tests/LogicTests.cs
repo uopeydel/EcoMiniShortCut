@@ -15,17 +15,28 @@ public class LogicTests
     public void CellFromPositionMatchesClient(float x, float z, int w, int h, int cx, int cy) =>
         Assert.Equal((cx, cy), Cells.FromPosition(x, z, w, h));
 
-    [Fact]
-    public void NameNeedsTerminatorAndPrintableText()
+    static byte[] WHead(string inline, int len, int cap, uint ptr = 0)
     {
-        var ok = new byte[66];
-        Encoding.Unicode.GetBytes("HelperI").CopyTo(ok, 0);
-        Assert.Equal("HelperI", GameReader.CleanName(ok));
-        var garbage = new byte[66];
-        Encoding.Unicode.GetBytes("ab\u0001cd").CopyTo(garbage, 0);
-        Assert.Equal("", GameReader.CleanName(garbage));
-        var full = Enumerable.Repeat((byte)0x41, 66).ToArray();
-        Assert.Equal("", GameReader.CleanName(full));
+        var h = new byte[24];
+        Encoding.Unicode.GetBytes(inline).CopyTo(h, 0);
+        if (ptr != 0) BinaryPrimitives.WriteUInt32LittleEndian(h, ptr);
+        BinaryPrimitives.WriteInt32LittleEndian(h.AsSpan(0x10), len);
+        BinaryPrimitives.WriteInt32LittleEndian(h.AsSpan(0x14), cap);
+        return h;
+    }
+
+    [Fact]
+    public void NameIsMsvcWString()
+    {
+        // ในตัว (ความจุ 7): ไบต์จริงจากเกม 2026-10-26
+        Assert.Equal("Seofon", GameReader.WString(WHead("Seofon", 6, 7), (_, _) => throw new InvalidOperationException()));
+        // ตัวชี้ (ความจุ 15): ข้อความอยู่ที่ 0x33100940
+        var text = Encoding.Unicode.GetBytes("Astralist");
+        Assert.Equal("Astralist", GameReader.WString(WHead("", 9, 15, 0x33100940), (p, n) => p == 0x33100940 && n == 18 ? text : throw new InvalidOperationException()));
+        // ความยาวผิด / ตัวอักษรควบคุม = ไม่ใช่ชื่อ
+        Assert.Equal("", GameReader.WString(WHead("abc", 0, 7), (_, _) => []));
+        Assert.Equal("", GameReader.WString(WHead("abc", 40, 47), (_, _) => []));
+        Assert.Equal("", GameReader.WString(WHead("ab\u0001", 3, 7), (_, _) => []));
     }
 
     [Fact]
@@ -90,13 +101,6 @@ public class LogicTests
         Skills = new() { [3368] = 5, [3075] = 5, [3434] = 5, [101] = 5 }, Units = [.. units],
         SkillState = busy ? 3 : 0, AimMode = 0, WalkCast = 0,
     };
-
-    [Fact]
-    public void PlanSkipsWhileCasting()
-    {
-        Assert.Null(Engine.Plan(State(busy: true), new RowSetting { Character = "Carldy", Skill = 3368 }, Table(), out var why));
-        Assert.StartsWith("ข้าม: กำลังร่าย", why);
-    }
 
     [Fact]
     public void PlanSelfSkillIgnoresTargetAndClampsLevel()

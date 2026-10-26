@@ -39,6 +39,10 @@ static class Addr
     public const uint ActorName = 0x118D4;
     /// <summary>u32 สถานะสกิล: 0 ว่าง, 1 เล็งอยู่, 2 ส่งแล้ว, 3 กำลังร่าย, 4 ร่ายต่อคิว (FUN_008BF1A0, FUN_009200F0)</summary>
     public const uint ActorSkillState = 0x123E4;
+    /// <summary>
+    /// u32 เวลาร่าย (ms) ที่เซิร์ฟตอบ 0x1389 สำเร็จ + u32 เวลาที่ร่ายไปแล้ว (แถบร่าย): FUN_008BF1A0 -> FUN_009011A0 ตั้งตอนร่ายผ่านเท่านั้น
+    /// </summary>
+    public const uint ActorCastMs = 0x124E8, ActorCastElapsed = 0x124EC;
     /// <summary>byte 1 = ใช้ได้ (FUN_008E4530 ตรวจก่อนคืน actor)</summary>
     public const uint ActorValid = 0x122C8;
     /// <summary>สกิลที่มี (FUN_0053D510 จาก 0x0226): 9 หมวด x 100 ช่อง; เลขสกิล u16 ที่ +0x12714 + หมวด*200, เลเวล byte ที่ +0x12E1C + หมวด*100</summary>
@@ -74,9 +78,31 @@ sealed class GameState
     public int Distance(Unit u) => Math.Max(Math.Abs(u.CellX - CellX), Math.Abs(u.CellY - CellY));
 }
 
+/// <summary>สถานะการร่ายของตัวเรา (อ่านเร็ว ไว้ดูทุก ~20 ms)</summary>
+readonly record struct CastState(int State, int Aim, int WalkCast, int CastMs, int CastElapsed)
+{
+    public bool Busy => State != 0 || Aim != 0 || WalkCast != 0;
+}
+
 /// <summary>อ่าน GameState จากหน่วยความจำ</summary>
 static class GameReader
 {
+    /// <summary>สถานะการร่ายของตัวเรา (null = อ่านไม่ได้ / ออกจากเกม)</summary>
+    public static CastState? ReadCast(GameMemory m)
+    {
+        try
+        {
+            uint world = m.U32(m.Va(Addr.World));
+            if (world == 0) return null;
+            uint own = m.U32(world + Addr.WorldOwnActor);
+            if (own == 0) return null;
+            var c = m.Read(own + Addr.ActorCastMs, 8);
+            return new CastState((int)m.U32(own + Addr.ActorSkillState), (int)m.U32(m.Va(Addr.AimMode)), (int)m.U32(m.Va(Addr.WalkCast)),
+                BitConverter.ToInt32(c, 0), BitConverter.ToInt32(c, 4));
+        }
+        catch (IOException) { return null; }
+    }
+
     /// <summary>อ่านสถานะ (null = ยังไม่เข้าเกม / หน้าล็อกอิน / ข้อมูลไม่สมเหตุสมผล)</summary>
     public static GameState? Read(GameMemory m)
     {
@@ -129,19 +155,27 @@ static class GameReader
         return (BitConverter.ToSingle(b, 0), BitConverter.ToSingle(b, 8));
     }
 
-    /// <summary>ชื่อ UTF-16 (ไม่เกิน 32 ตัว); มีตัวอักษรแปลก = ไม่ใช่ชื่อ (คืน "")</summary>
+    /// <summary>
+    /// ชื่อ = std::wstring ของ MSVC (24 byte: ข้อความ 8 ตัวในตัว หรือตัวชี้ถ้าความจุ &gt; 7, ความยาว u32 +0x10, ความจุ u32 +0x14;
+    /// live 2026-10-26: ชื่อ 9 ตัว = ตัวชี้, ชื่อสั้นที่เคยยาว = ตัวชี้ด้วย). มีตัวอักษรแปลก = ไม่ใช่ชื่อ (คืน "")
+    /// </summary>
     internal static string ReadName(GameMemory m, uint actor)
     {
-        var b = m.Read(actor + Addr.ActorName, 66);
-        return CleanName(b);
+        var head = m.Read(actor + Addr.ActorName, 24);
+        return WString(head, (ptr, n) => m.Read(ptr, n));
+    }
+
+    internal static string WString(ReadOnlySpan<byte> head, Func<uint, int, byte[]> read)
+    {
+        int len = BinaryPrimitives.ReadInt32LittleEndian(head[0x10..]), cap = BinaryPrimitives.ReadInt32LittleEndian(head[0x14..]);
+        if (len <= 0 || len > 32 || cap < len) return "";
+        var text = cap <= 7 ? head[..(len * 2)].ToArray() : read(BinaryPrimitives.ReadUInt32LittleEndian(head), len * 2);
+        return CleanName(text);
     }
 
     internal static string CleanName(ReadOnlySpan<byte> b)
     {
-        int end = 0;
-        while (end + 1 < b.Length && (b[end] | b[end + 1]) != 0) end += 2;
-        if (end >= 64) return ""; // ไม่มี 0 ปิดท้ายใน 32 ตัว
-        var s = Encoding.Unicode.GetString(b[..end]);
+        var s = Encoding.Unicode.GetString(b);
         foreach (char c in s)
             if (char.IsControl(c) || char.IsSurrogate(c) || c == '�') return "";
         return s;

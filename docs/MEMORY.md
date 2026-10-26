@@ -23,13 +23,32 @@ GROUND_SKILL.md, SKILL_USE.md, then checked live on 3 running games (Carldy, Hel
 | actor valid | actor +0x122C8 byte == 1 | FUN_008E4530 |
 | position | actor +0x11824 float x, +0x1182C float z (1/100 cell from the map centre) | FUN_009309A0 |
 | cell | `(int)((W*100*0.5 + (int)(x*100)*0.01)*0.01)`, `(int)((H*100*0.5 - (int)(z*100)*0.01)*0.01)`, W / H = u16 at grid 0x095AE7AC +0x28 / +0x2A | FUN_0053BBF0 |
-| name | actor +0x118D4 UTF-16 (players and partners; monsters keep something else there) | live scan: HelperI / HelperX / Carldy / Tiny9 / Tiny10 |
+| name | actor +0x118D4 MSVC `std::wstring` (24 bytes: text inline when capacity u32 +0x14 is 7, else a pointer in the first 4 bytes; length u32 +0x10). Players and partners; monsters keep something else there | live scan: HelperI / Carldy inline; 2026-10-26 "Astisalia" (9) = pointer, a 5-letter name with capacity 15 = pointer too (read inline it showed garbage) |
+| cast bar | own actor +0x124E8 u32 cast time ms, +0x124EC elapsed (reset to 0 then grows each frame up to the cast time) | FUN_009011A0 (called by FUN_008BF1A0 only when 0x1389 says OK), FUN_00905AB0, FUN_008FD6A0 |
 | skills | own actor: ids u16[100] at +0x12714 + group*200, level byte[100] at +0x12E1C + group*100, 9 groups (level 0 = not learned; +0x13524 = job level needed) | FUN_0053D510 (0x0226 handler) |
 | skill state | own actor +0x123E4 u32: 0 idle, 1 aiming, 2 sent, 3 casting, 4 queued, 5 skill effect playing (seen live) | FUN_008BF1A0, FUN_009200F0 |
 | aim mode | 0x0960334C (0 none) | GROUND_SKILL.md |
 | walk then cast | 0x09603348 (0 none) | GROUND_SKILL.md |
 
 Busy = skill state != 0 or aim != 0 or walk-cast != 0. Seen live: idle 0; 300 ms after a self skill 5; after a picked / ground skill 3; back to 0 when done.
+
+## Did the cast work? (queue, 2026-10-26)
+
+After the call, the program reads skill state, aim, walk-cast and the cast bar every 20 ms (`CastJudge`):
+
+| seen | meaning | code |
+|---|---|---|
+| state 5 | success (skill motion / effect) | hit frame, HIT_EFFECTS.md |
+| state 3 / 4 and the cast bar changed (cast ms differs from before, or elapsed moved) | success (server said OK, casting) | FUN_008BF1A0 -> FUN_009011A0 |
+| everything idle again without the above | failed: the server refused (cooldown, MP, ...: FUN_00868600 sets the state back to 0 unless it is 5) or the client never pressed (FUN_009200F0 / FUN_00915090 return early: sitting, riding, events ...; state stays 0) | |
+| still busy after 3 s, no sign | taken as success (for example walking into range), so the skill is not cast twice | |
+
+Seen live: refused press on Astisalia (sitting in town 10065000): state stays 0, judged Failed at 0 ms. Success samples from 2026-10-25:
+Cardinal state 5 at 300 ms, Holy Weapon / Gospel state 3 at 300 ms. The cast-bar sign itself has not been watched live yet.
+
+Queue per game (`ClientQueue`, one thread per eco.exe): due rows of that character in order of the queue key (due time; on a tie the row
+above goes first). It waits while busy, casts, judges the result, and on success waits until idle again. Next due = time of the cast +
+seconds. On failure the row goes to the back of the queue (key = now) and waits 2, 4, 8 ... s (at most the row's seconds) before the retry.
 
 ## Skill table (data/effect/effect.ssp in the game folder)
 
