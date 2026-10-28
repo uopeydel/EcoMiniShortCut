@@ -56,8 +56,10 @@ Record 728 bytes per skill level: u16 id, name UTF-16 at 4-131, **byte 0x284 act
 writes GAME_SKILL_INFO_PASSIVE)**, level 0x286, MP 0x288, SP 0x28A, range 0x28E, target kind 0x28F (1 self, 2 actor, 3 actor / self,
 4 ground), use flags u16 0x29A (0x40 support, 0x10 attack).
 Buff = active, not attack, and (kind 1, or support). Attack / curse (2026-10-26) = active and attack flag 0x10: curses (Curse 3084,
-Magic Sleep 6678, Mystic Slow 3140 ...) have flags 0x32 like attack skills. Target = the nearest monster (world +0x1C map, actor valid,
-position as players) within min(range 0x28E, 5) cells so the client never walks; ground = that monster's cell; kind 1 = cast at once.
+Magic Sleep 6678, Mystic Slow 3140 ...) have flags 0x32 like attack skills. Target = a monster (world +0x1C map, actor valid,
+position as players) within the skill range 0x28E (2026-10-28: no 5-cell cap; the client checks range as a square like ours, so in
+range = no walk); ground = that monster's cell; kind 1 = cast at once. Several games spread their targets (`TargetClaims`, shared by
+all queues): pick the monster the fewest other games aimed at in the last 30 s, on a tie keep this game's last one, else random.
 `--dump` 2026-10-26: 5 games on map 20104000 saw the same monster ids at the same cells. The Nekogame client's effect.ssp already has English names.
 
 ## Calling the client (no d3d8.dll)

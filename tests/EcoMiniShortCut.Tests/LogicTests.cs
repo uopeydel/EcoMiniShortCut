@@ -164,40 +164,71 @@ public class LogicTests
     }
 
     [Fact]
-    public void PlanAttackPicksNearestMonsterWithinFive()
+    public void PlanAttackUsesMonsterInSkillRange()
     {
-        var t = Table();
-        var st = Fighter(Mob(500, 14, 10), Mob(501, 12, 11), Mob(502, 16, 10));
-        // เป้า = ตัวใกล้สุด (ไม่สนชื่อเป้าที่ตั้งไว้)
+        var t = Table(); // ระยะสกิลใน FakeSsp = 6
+        var st = Fighter(Mob(501, 12, 11));
+        // เป้า = มอนในระยะ (ไม่สนชื่อเป้าที่ตั้งไว้)
         Assert.Equal((5, CastTarget.OnActor(501)), Engine.Plan(st, new RowSetting { Skill = 3084, Target = "HelperI" }, t, out _));
-        // วางพื้น = ช่องของตัวใกล้สุด
+        // วางพื้น = ช่องของมอนนั้น
         Assert.Equal((5, CastTarget.OnCell(12, 11)), Engine.Plan(st, new RowSetting { Skill = 3046 }, t, out _));
         // ออกเลย = ไม่ต้องมีเป้า
         Assert.Equal((5, CastTarget.Self), Engine.Plan(Fighter(), new RowSetting { Skill = 2142 }, t, out _));
-        // ไกลเกิน 5 ช่อง = ข้าม (ไม่เดินเข้าไป)
-        Assert.Null(Engine.Plan(Fighter(Mob(502, 16, 10)), new RowSetting { Skill = 3084 }, t, out var why));
-        Assert.Equal("ข้าม: ไม่มีมอนใกล้", why);
-        Assert.Null(Engine.Plan(Fighter(Mob(502, 16, 10)), new RowSetting { Skill = 3046 }, t, out _));
+        // ห่าง 6 = ในระยะสกิล 6 (เกิน 5 ได้แล้ว)
+        Assert.Equal((5, CastTarget.OnActor(502)), Engine.Plan(Fighter(Mob(502, 16, 10)), new RowSetting { Skill = 3084 }, t, out _));
+        // เกินระยะสกิล = ข้าม (ไม่เดินเข้าไป)
+        Assert.Null(Engine.Plan(Fighter(Mob(503, 17, 10)), new RowSetting { Skill = 3084 }, t, out var why));
+        Assert.Equal("ข้าม: ไม่มีมอนในระยะ", why);
+        Assert.Null(Engine.Plan(Fighter(Mob(503, 17, 10)), new RowSetting { Skill = 3046 }, t, out _));
     }
 
     [Fact]
-    public void AttackReachIsSkillRangeUpToFive()
+    public void AttackReachIsSkillRange()
     {
         Assert.Equal(1, Engine.AttackReach(new SkillLevel(1, TargetKind.Actor, 1, 0x34, 0, 0)));
-        Assert.Equal(5, Engine.AttackReach(new SkillLevel(1, TargetKind.Actor, 8, 0x32, 0, 0)));
+        Assert.Equal(8, Engine.AttackReach(new SkillLevel(1, TargetKind.Actor, 8, 0x32, 0, 0)));
         Assert.Equal(1, Engine.AttackReach(new SkillLevel(1, TargetKind.Actor, 0, 0x32, 0, 0)));
         // ระยะสกิล 1 = มอนห่าง 2 ช่องไม่ยิง
-        Assert.Null(Engine.NearestMonster(Fighter(Mob(500, 12, 10)), 1));
+        Assert.Empty(Engine.MonstersInReach(Fighter(Mob(500, 12, 10)), 1));
+    }
+
+    static GameState FighterOn(int pid, params Unit[] monsters) => new()
+    {
+        ProcessId = pid, Name = $"P{pid}", OwnId = pid, Map = 1, CellX = 10, CellY = 10,
+        Skills = [], Units = [], Monsters = [.. monsters], SkillState = 0, AimMode = 0, WalkCast = 0,
+    };
+
+    [Fact]
+    public void ClaimsSpreadAcrossGames()
+    {
+        var now = new DateTime(2026, 10, 28, 12, 0, 0);
+        var c = new TargetClaims(() => now, new Random(1));
+        Unit[] mobs = [Mob(500, 11, 10), Mob(501, 13, 10), Mob(502, 10, 14)];
+        // 3 จอ 3 ตัว = คนละตัว
+        var picks = new[] { 1, 2, 3 }.Select(pid => c.Pick(FighterOn(pid), mobs)!.Id).ToList();
+        Assert.Equal([500, 501, 502], picks.Order());
+        // จอที่ 4 = ตัวไหนก็ได้ (ทุกตัวมี 1 จอเท่ากัน); จอเดิมเลือกใหม่ = ตัวเดิม (ไม่สลับไปมา)
+        Assert.Equal(picks[0], c.Pick(FighterOn(1), mobs)!.Id);
+        Assert.Equal(picks[1], c.Pick(FighterOn(2), mobs)!.Id);
     }
 
     [Fact]
-    public void NearestTieIsRandom()
+    public void ClaimsShareSingleMonsterAndExpire()
     {
-        var st = Fighter(Mob(500, 11, 10), Mob(501, 9, 10), Mob(502, 10, 13));
-        var seen = new HashSet<int>();
-        var rnd = new Random(1);
-        for (int i = 0; i < 50; i++) seen.Add(Engine.NearestMonster(st, 5, rnd)!.Id);
-        Assert.Equal([500, 501], seen.Order());
+        var now = new DateTime(2026, 10, 28, 12, 0, 0);
+        var c = new TargetClaims(() => now);
+        Unit[] one = [Mob(500, 11, 10)];
+        // มีตัวเดียว = ทุกจอยิงตัวเดียวกัน
+        Assert.All(new[] { 1, 2, 3 }, pid => Assert.Equal(500, c.Pick(FighterOn(pid), one)!.Id));
+        Assert.Null(c.Pick(FighterOn(4), []));
+        // ตัวอื่นเข้ามา: จอ 4 เลือกตัวที่ยังไม่มีใครเล็ง
+        Unit[] two = [Mob(500, 11, 10), Mob(501, 12, 10)];
+        Assert.Equal(501, c.Pick(FighterOn(4), two)!.Id);
+        // จอ 1 เลือกใหม่: 500 มี 2 จอ (2, 3), 501 มี 1 จอ (4) = ย้ายไป 501
+        Assert.Equal(501, c.Pick(FighterOn(1), two)!.Id);
+        // การเล็งที่เก่าเกิน 30 วินาที = ไม่นับ: จอ 5 เห็นทุกตัวว่าง, ตัวในระยะตัวเดียวคือ 500
+        now = now.AddSeconds(31);
+        Assert.Equal(500, c.Pick(FighterOn(5), one)!.Id);
     }
 
     [Fact]

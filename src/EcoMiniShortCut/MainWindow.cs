@@ -178,7 +178,7 @@ sealed unsafe class MainWindow
             var kind = info?.Kind;
             if (info is { IsOffense: true })
             {
-                // โจมตี / คำสาป: เป้าเลือกเอง (มอนใกล้สุด) หรือกดแล้วออกเลย
+                // โจมตี / คำสาป: เป้าเลือกเอง (มอนในระยะ กระจายกับจออื่น) หรือกดแล้วออกเลย
                 var only = new List<string> { Engine.SelfTarget };
                 SetCombo(r.H[ColTarget], ref r.Targets, only, 0, _ => OffenseLabel(st!, info));
             }
@@ -205,13 +205,13 @@ sealed unsafe class MainWindow
         _ => "",
     };
 
-    /// <summary>ป้ายเป้าของสกิลโจมตี: ออกเลย / มอนใกล้สุดในระยะ (+ ระยะของตัวที่ใกล้สุดตอนนี้)</summary>
+    /// <summary>ป้ายเป้าของสกิลโจมตี: ออกเลย / มอนในระยะสกิล (+ จำนวนตอนนี้)</summary>
     static string OffenseLabel(GameState st, SkillLevel info)
     {
         if (info.Kind == TargetKind.Self) return "(ออกเลย)";
         int reach = Engine.AttackReach(info);
-        var near = st.Monsters.Where(u => st.Distance(u) <= reach).Select(st.Distance).DefaultIfEmpty(-1).Min();
-        return near < 0 ? $"มอนใกล้สุด ≤{reach} (ไม่มี)" : $"มอนใกล้สุด ≤{reach} ({near})";
+        int n = Engine.MonstersInReach(st, reach).Count;
+        return n == 0 ? $"มอนในระยะ ≤{reach} (ไม่มี)" : $"มอนในระยะ ≤{reach} ({n} ตัว)";
     }
 
     static string TargetLabel(GameState? st, string name)

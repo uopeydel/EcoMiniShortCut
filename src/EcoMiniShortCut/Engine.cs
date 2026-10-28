@@ -96,7 +96,7 @@ sealed class CastJudge(CastState before)
 /// ในจอเดียวกัน แถวที่ถึงเวลาเข้าคิวตามเวลา (เท่ากัน = ตามลำดับแถว): ตัวละครยังร่าย / เล็งอยู่ = รอ; ร่ายสำเร็จ = รอจนร่ายเสร็จแล้วค่อยตัวต่อไป,
 /// นับรอบใหม่จากเวลาที่ร่ายจริง; ร่ายไม่สำเร็จ (คูลดาวน์ ฯลฯ) = ไปต่อท้ายคิว ลองใหม่ (เว้น 2, 4, 8 ... วินาที ไม่เกินรอบของแถว)
 /// </summary>
-sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows, SkillTable skills, IClock clock)
+sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows, SkillTable skills, IClock clock, TargetClaims? claims = null)
 {
     /// <summary>ร่ายเสร็จช้าสุดเท่านี้ (ไม่ว่างเกินนี้ = เลิกรอ)</summary>
     public const int MaxCastWait = 60_000;
@@ -136,7 +136,7 @@ sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows,
             return true;
         }
 
-        var plan = Engine.Plan(st, set, skills, out string why);
+        var plan = Engine.Plan(st, set, skills, out string why, claims);
         if (plan is null)
         {
             // ข้ามรอบนี้ (เป้าไม่อยู่ใกล้ / ไม่มีสกิล): นับรอบใหม่
@@ -186,6 +186,43 @@ sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows,
         row.QueueKey = clock.Now;
         row.NotBefore = clock.Now.AddSeconds(delay);
         row.Status = $"✗ ลองใหม่ {row.NotBefore:HH:mm:ss} {why}";
+    }
+}
+
+/// <summary>
+/// เป้ามอนที่แต่ละจอเล็งอยู่ (ใช้ร่วมกันทุกจอ; ผู้ใช้ 2026-10-28): หลายจอยิงมอน = กระจายไปหลาย ๆ ตัว ไม่รุมตัวเดียว,
+/// มีมอนตัวเดียว = ยิงตัวเดียวกันพร้อมกันได้. เลือก = ตัวที่จออื่นเล็งอยู่น้อยสุด; เท่ากัน = ตัวเดิมของจอนี้ก่อน (ไม่สลับไปมา) แล้วสุ่ม.
+/// เลขมอนเหมือนกันทุกจอ (--dump 2026-10-26: 5 จอเห็นเลขเดียวกัน). การเล็งเก่ากว่า Expire = ไม่นับ
+/// </summary>
+sealed class TargetClaims(Func<DateTime>? now = null, Random? random = null)
+{
+    public static readonly TimeSpan Expire = TimeSpan.FromSeconds(30);
+    /// <summary>ไม่แบ่งกับใคร (คำสั่ง --cast)</summary>
+    public static TargetClaims None => new();
+
+    readonly Func<DateTime> now = now ?? (() => DateTime.Now);
+    readonly Random random = random ?? Random.Shared;
+    readonly object gate = new();
+    /// <summary>จอ (pid) -> (แผนที่, มอน, เวลาที่เล็ง)</summary>
+    readonly Dictionary<int, (uint Map, int Monster, DateTime At)> claims = [];
+
+    /// <summary>เลือกเป้าจาก candidates แล้วจดว่าจอนี้เล็งตัวนั้น (ไม่มี = null)</summary>
+    public Unit? Pick(GameState st, IReadOnlyList<Unit> candidates)
+    {
+        if (candidates.Count == 0) return null;
+        lock (gate)
+        {
+            var t = now();
+            var counts = new Dictionary<int, int>();
+            foreach (var (pid, c) in claims)
+                if (pid != st.ProcessId && c.Map == st.Map && t - c.At < Expire) counts[c.Monster] = counts.GetValueOrDefault(c.Monster) + 1;
+            int mine = claims.TryGetValue(st.ProcessId, out var own) && own.Map == st.Map ? own.Monster : 0;
+            int least = candidates.Min(u => counts.GetValueOrDefault(u.Id));
+            var free = candidates.Where(u => counts.GetValueOrDefault(u.Id) == least).ToList();
+            var pick = free.FirstOrDefault(u => u.Id == mine) ?? free[random.Next(free.Count)];
+            claims[st.ProcessId] = (st.Map, pick.Id, t);
+            return pick;
+        }
     }
 }
 
@@ -250,6 +287,8 @@ sealed class Engine : IDisposable
     readonly object gate = new();
     readonly Dictionary<int, GameSession> games = [];
     readonly List<RowState> rows = [];
+    /// <summary>เป้ามอนของทุกจอ (กระจายเป้า)</summary>
+    readonly TargetClaims claims = new();
     bool running;
 
     public SkillTable Skills { get; }
@@ -341,7 +380,7 @@ sealed class Engine : IDisposable
                 s = new GameSession(m);
                 bool start;
                 lock (gate) { games[pid] = s; start = running; }
-                if (start) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance));
+                if (start) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance, claims));
             }
             var st = GameReader.Read(s.Memory);
             lock (gate) s.State = st;
@@ -353,16 +392,16 @@ sealed class Engine : IDisposable
     {
         List<GameSession> list;
         lock (gate) { running = true; list = [.. games.Values]; }
-        foreach (var s in list) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance));
+        foreach (var s in list) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance, claims));
     }
 
     /// <summary>
     /// ตัดสินว่าจะร่ายอย่างไร (null = ข้าม, เหตุผลใน why): มีสกิล, เป็นบัฟ / โจมตี / คำสาป, เป้าอยู่ใน 5 ช่อง.
     /// เลือกเป้า = ใส่ยูนิต; วางพื้น = ช่องที่ยูนิตยืน; ใช้กับตัวเอง = กดเลย. (ว่างหรือไม่ = ClientQueue รอเอง)
-    /// โจมตี / คำสาป (ผู้ใช้ 2026-10-26): ไม่เดิน; เป้า = มอนใกล้สุดในระยะสกิล ≤ 5 ช่อง (เท่ากัน = สุ่ม), วางพื้น = ช่องของมอนนั้น,
-    /// ออกเลย = กดเลย. ไม่มีมอนใกล้ = ข้ามรอบ
+    /// โจมตี / คำสาป (ผู้ใช้ 2026-10-26, 10-28): ไม่เดิน; เป้า = มอนในระยะสกิลที่จออื่นเล็งน้อยสุด (TargetClaims), วางพื้น = ช่องของมอนนั้น,
+    /// ออกเลย = กดเลย. ไม่มีมอนในระยะ = ข้ามรอบ
     /// </summary>
-    internal static (int Level, CastTarget Target)? Plan(GameState st, RowSetting set, SkillTable table, out string why, Random? random = null)
+    internal static (int Level, CastTarget Target)? Plan(GameState st, RowSetting set, SkillTable table, out string why, TargetClaims? claims = null)
     {
         why = "";
         if (set.Skill == 0) { why = "ยังไม่เลือกสกิล"; return null; }
@@ -374,9 +413,9 @@ sealed class Engine : IDisposable
         if (info.Kind == TargetKind.Self) return (level, CastTarget.Self);
         if (info.IsOffense)
         {
-            // โจมตี / คำสาป: มอนสเตอร์ที่ใกล้ที่สุด ในระยะสกิลและไม่เกิน 5 ช่อง (ไกลกว่าระยะสกิล client จะเดินเข้าไป: ไม่เอา)
-            var m = NearestMonster(st, AttackReach(info), random);
-            if (m is null) { why = "ข้าม: ไม่มีมอนใกล้"; return null; }
+            // โจมตี / คำสาป: มอนในระยะสกิล (ไกลกว่านั้น client จะเดินเข้าไป: ไม่เอา), กระจายเป้ากับจออื่น (TargetClaims)
+            var m = (claims ?? TargetClaims.None).Pick(st, MonstersInReach(st, AttackReach(info)));
+            if (m is null) { why = "ข้าม: ไม่มีมอนในระยะ"; return null; }
             return (level, info.Kind == TargetKind.Ground ? CastTarget.OnCell(m.CellX, m.CellY) : CastTarget.OnActor(m.Id));
         }
 
@@ -390,18 +429,14 @@ sealed class Engine : IDisposable
         return (level, info.Kind == TargetKind.Ground ? CastTarget.OnCell(cx, cy) : CastTarget.OnActor(actor));
     }
 
-    /// <summary>ระยะที่ยิงสกิลโจมตีได้โดยไม่เดิน: ระยะสกิล (byte 0x28E, อย่างน้อย 1) แต่ไม่เกิน 5 ช่อง</summary>
-    internal static int AttackReach(SkillLevel info) => Math.Clamp(info.Range, 1, NearCells);
+    /// <summary>
+    /// ระยะที่ยิงสกิลโจมตีได้โดยไม่เดิน = ระยะของสกิล (byte 0x28E, อย่างน้อย 1; ผู้ใช้ 2026-10-28: ไม่จำกัด 5 ช่อง).
+    /// client ตรวจระยะแบบสี่เหลี่ยมเหมือน GameState.Distance: ในระยะ = ยิงเลย, เกิน = เดินเข้าไป
+    /// </summary>
+    internal static int AttackReach(SkillLevel info) => Math.Max(1, info.Range);
 
-    /// <summary>มอนสเตอร์ที่ใกล้ที่สุดในระยะ (ใกล้เท่ากันหลายตัว = สุ่มหนึ่งตัว)</summary>
-    internal static Unit? NearestMonster(GameState st, int reach, Random? random = null)
-    {
-        var near = st.Monsters.Where(u => st.Distance(u) <= reach).ToList();
-        if (near.Count == 0) return null;
-        int best = near.Min(st.Distance);
-        var top = near.Where(u => st.Distance(u) == best).ToList();
-        return top[(random ?? Random.Shared).Next(top.Count)];
-    }
+    /// <summary>มอนสเตอร์ในระยะ (ไม่สนว่าจอไหนเล็งอยู่)</summary>
+    internal static List<Unit> MonstersInReach(GameState st, int reach) => [.. st.Monsters.Where(u => st.Distance(u) <= reach)];
 
     public void Dispose()
     {
