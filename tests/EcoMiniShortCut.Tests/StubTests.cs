@@ -14,8 +14,13 @@ public class StubTests
     {
         var b = Stub.WndProc(0x10000000, 0x77001234);
         int jne = IndexOf(b, 0x75, 0x0B);
+        int click = IndexOf(b, [0x81, 0x7D, 0x0C, .. BitConverter.GetBytes(Stub.WmLButtonDown)]);
+        Assert.Equal(click, jne + 2 + 0x0B);
+        // คลิกซ้าย = inc [0x208] แล้วส่งต่อ; อื่น ๆ ข้ามไปส่งต่อเลย
+        int jne2 = IndexOf(b, 0x75, 0x06);
         int pass = IndexOf(b, 0xFF, 0x75, 0x14);
-        Assert.Equal(pass, jne + 2 + 0x0B);
+        Assert.Equal([0xFF, 0x05, .. BitConverter.GetBytes(0x10000000u + Stub.ClicksAt)], b[(jne2 + 2)..pass]);
+        Assert.Equal(pass, jne2 + 2 + 6);
         // ข้อความ, ที่อยู่คำสั่ง, procedure เดิม, CallWindowProc อยู่ในโค้ด
         Assert.True(IndexOf(b, BitConverter.GetBytes(Stub.Message)) > 0);
         Assert.True(IndexOf(b, BitConverter.GetBytes(0x10000000u + Stub.ThunkAt)) > 0);
@@ -53,6 +58,14 @@ public class StubTests
     {
         var b = Stub.Thunk(g => g, 0x20000000, 3434, 5, CastTarget.OnCell(43, 30));
         Assert.True(IndexOf(b, [0x68, 30, 0, 0, 0, 0x68, 43, 0, 0, 0, 0xB8, .. BitConverter.GetBytes(GameFunc.SkillCell)]) > 0);
+    }
+
+    [Fact]
+    public void WalkThunkPushesFiveArgs()
+    {
+        var b = Stub.WalkThunk(g => g, 12, 34);
+        byte[] want = [0x6A, 0, 0x6A, 1, 0x6A, 0, 0x68, 34, 0, 0, 0, 0x68, 12, 0, 0, 0, 0xB8, .. BitConverter.GetBytes(GameFunc.Walk), 0xFF, 0xD0, 0x83, 0xC4, 20, 0xB8, 1, 0, 0, 0, 0xC3];
+        Assert.Equal(want, b);
     }
 
     [Fact]

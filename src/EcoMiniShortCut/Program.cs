@@ -71,6 +71,31 @@ static class Program
                         Console.WriteLine($"  monster {u.Id} cell {u.CellX},{u.CellY} dist {st.Distance(u)}");
                 }
                 return 0;
+            case "--grid" when args.Length >= 2:
+            {
+                // อ่านอย่างเดียว: ตารางเดินได้ + ทางไปหามอนตัวใกล้สุด (ไม่สั่งเดิน)
+                var st = engine.Find(args[1]);
+                if (st is null) { Console.WriteLine($"not online: {args[1]}"); return 1; }
+                var g = WalkGrid.Read(engine.Session(st.ProcessId)!.Memory, st.Map);
+                if (g is null) { Console.WriteLine("grid: cannot read"); return 1; }
+                int open = 0;
+                for (int y = 0; y < g.Height; y++) for (int x = 0; x < g.Width; x++) if (g.Walkable(x, y)) open++;
+                Console.WriteLine($"map {st.Map} grid {g.Width}x{g.Height}, walkable (after warp avoid) {open}, event cells {g.Events}, me {st.CellX},{st.CellY} walkable {g.Walkable(st.CellX, st.CellY)}");
+                foreach (var mob in st.Monsters.OrderBy(st.Distance).Take(5))
+                {
+                    var path = PathFinder.Find(g, (st.CellX, st.CellY), (x, y) => Math.Max(Math.Abs(x - mob.CellX), Math.Abs(y - mob.CellY)) <= 1, (mob.CellX, mob.CellY));
+                    Console.WriteLine($"  monster {mob.Id} cell {mob.CellX},{mob.CellY} dist {st.Distance(mob)}: " +
+                        (path is null ? "no path" : $"{path.Count - 1} steps, first leg {PathFinder.FirstLeg(g, path, Walker.Leg)}"));
+                }
+                for (int y = 0; y < g.Height && g.Width <= 64; y++)
+                {
+                    var line = new StringBuilder();
+                    for (int x = 0; x < g.Width; x++)
+                        line.Append(x == st.CellX && y == st.CellY ? '@' : st.Monsters.Any(u => u.CellX == x && u.CellY == y) ? 'm' : g.Walkable(x, y) ? '.' : '#');
+                    Console.WriteLine("  " + line);
+                }
+                return 0;
+            }
             case "--cast" when args.Length >= 3:
             {
                 var st = engine.Find(args[1]);

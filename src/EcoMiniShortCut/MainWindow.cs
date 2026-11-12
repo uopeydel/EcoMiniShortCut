@@ -4,13 +4,13 @@ using System.Runtime.InteropServices;
 namespace EcoMiniShortCut;
 
 /// <summary>
-/// หน้าต่างหลัก (Win32 ล้วน): แต่ละแถว = ตัวละครต้นทาง | สกิล (บัฟ / โจมตี / คำสาป) | เลเวล | เป้าหมาย (ไม่เกิน 5 ช่อง) | ทุกกี่วินาที | เปิด | สถานะ | ลบ.
+/// หน้าต่างหลัก (Win32 ล้วน): แต่ละแถว = ตัวละครต้นทาง | Action (สกิลบัฟ / โจมตี / คำสาป) | เลเวล | เป้าหมาย | ทุกกี่วินาที | เปิด | เดิน | สถานะ | ลบ.
 /// รายการตัวละคร / เป้าหมาย อัปเดตทุก 3 วินาที
 /// </summary>
 sealed unsafe class MainWindow
 {
-    const int IdAdd = 10, IdInfo = 11, IdRowBase = 1000, Cols = 8;
-    const int ColChar = 0, ColSkill = 1, ColLevel = 2, ColTarget = 3, ColSecs = 4, ColOn = 5, ColStatus = 6, ColDelete = 7;
+    const int IdAdd = 10, IdInfo = 11, IdRowBase = 1000, Cols = 9;
+    const int ColChar = 0, ColSkill = 1, ColLevel = 2, ColTarget = 3, ColSecs = 4, ColOn = 5, ColStatus = 6, ColDelete = 7, ColWalk = 8;
     const nint TimerStatus = 1, TimerScan = 2;
     const string SelfLabel = "(ตัวเอง)";
 
@@ -25,11 +25,11 @@ sealed unsafe class MainWindow
 
     // ตำแหน่ง / ความกว้างของแต่ละคอลัมน์ (96 dpi)
     // หน้าจอกะทัดรัด (ผู้ใช้ 2026-10-26): ฟอนต์เล็ก แถวเตี้ย; รายการที่กางออกกว้างกว่าช่อง (CB_SETDROPPEDWIDTH) ให้อ่านชื่อเต็มได้
-    static readonly int[] X = [6, 110, 274, 304, 418, 456, 476, 632];
-    static readonly int[] W = [100, 160, 26, 110, 34, 16, 152, 20];
-    static readonly int[] DropW = [160, 300, 0, 200, 0, 0, 0, 0];
-    static readonly string[] Head = ["ตัวละคร", "สกิล (บัฟ / ตี / คำสาป)", "Lv", "เป้าหมาย ≤5 ช่อง", "ทุก วิ", "", "สถานะ", ""];
-    const int Top = 42, RowH = 24, ClientW = 658;
+    static readonly int[] X = [6, 110, 274, 304, 418, 456, 504, 648, 476];
+    static readonly int[] W = [100, 160, 26, 110, 34, 16, 140, 20, 16];
+    static readonly int[] DropW = [160, 300, 0, 200, 0, 0, 0, 0, 0];
+    static readonly string[] Head = ["ตัวละคร", "Action", "Lv", "เป้าหมาย", "ทุก วิ", "", "สถานะ", "", "เดิน"];
+    const int Top = 42, RowH = 24, ClientW = 674;
     const uint CbSetDroppedWidth = 0x0160;
 
     sealed class RowUi
@@ -72,7 +72,7 @@ sealed unsafe class MainWindow
         addButton = Child("BUTTON", "+ แถว", Native.BsPushButton | Native.WsTabStop, S(6), S(4), S(50), S(20), IdAdd);
         info = Child("STATIC", "", Native.SsLeft | Native.SsNoPrefix | Native.SsEndEllipsis, S(64), S(7), S(ClientW - 70), S(16), IdInfo);
         for (int c = 0; c < Cols; c++)
-            headers.Add(Child("STATIC", Head[c], Native.SsLeft | Native.SsNoPrefix, S(X[c]), S(27), S(W[c] + (c == ColSecs ? 20 : 0)), S(14), 0));
+            headers.Add(Child("STATIC", Head[c], Native.SsLeft | Native.SsNoPrefix, S(X[c]), S(27), S(W[c] + (c == ColSecs ? 20 : c == ColWalk ? 12 : 0)), S(14), 0));
 
         engine.Scan();
         Rebuild();
@@ -116,6 +116,7 @@ sealed unsafe class MainWindow
             r.H[ColOn] = Child("BUTTON", "", Native.BsAutoCheckBox | Native.WsTabStop, S(X[5]), y + S(2), S(W[5]), S(17), id + ColOn);
             r.H[ColStatus] = Child("STATIC", "", Native.SsLeft | Native.SsNoPrefix | Native.SsEndEllipsis, S(X[6]), y + S(4), S(W[6]), S(16), id + ColStatus);
             r.H[ColDelete] = Child("BUTTON", "×", Native.BsPushButton | Native.WsTabStop, S(X[7]), y + S(1), S(W[7]), S(19), id + ColDelete);
+            r.H[ColWalk] = Child("BUTTON", "", Native.BsAutoCheckBox | Native.WsTabStop, S(X[8]), y + S(2), S(W[8]), S(17), id + ColWalk);
             foreach (int c in (int[])[ColChar, ColSkill, ColTarget])
             {
                 Native.SendMessage(r.H[c], Native.CbSetMinVisible, 20, 0);
@@ -126,6 +127,7 @@ sealed unsafe class MainWindow
             updating = true;
             Native.SetWindowText(r.H[ColSecs], set.Seconds.ToString());
             Native.SendMessage(r.H[ColOn], Native.BmSetCheck, set.On ? 1 : 0, 0);
+            Native.SendMessage(r.H[ColWalk], Native.BmSetCheck, set.Walk ? 1 : 0, 0);
             updating = false;
             RefreshRow(i);
         }
@@ -159,14 +161,27 @@ sealed unsafe class MainWindow
             var chars = engine.Online().Select(s => s.Name).ToList();
             SetCombo(r.H[ColChar], ref r.Chars, chars, chars.IndexOf(set.Character), x => x);
 
-            // สกิลบัฟ แล้วตามด้วยสกิลโจมตี / คำสาป ที่ตัวละครนี้เรียนแล้ว
-            var skills = new List<int>();
+            // F1-F8 (กดปุ่มในเกม) แล้วสกิลบัฟ แล้วสกิลโจมตี / คำสาป ที่ตัวละครนี้เรียนแล้ว
+            var skills = Enumerable.Range(1, RowSetting.MaxKey).Select(k => -k).ToList();
             if (st is not null)
-                skills = [.. st.Skills.Where(k => engine.Skills.Get(k.Key)?.At(k.Value) is { IsUsable: true })
+                skills.AddRange(st.Skills.Where(k => engine.Skills.Get(k.Key)?.At(k.Value) is { IsUsable: true })
                     .OrderBy(k => engine.Skills.Get(k.Key)!.At(k.Value)!.IsOffense)
-                    .ThenBy(k => engine.Skills.Get(k.Key)!.Display, StringComparer.Ordinal).Select(k => k.Key)];
+                    .ThenBy(k => engine.Skills.Get(k.Key)!.Display, StringComparer.Ordinal).Select(k => k.Key));
             SetCombo(r.H[ColSkill], ref r.Skills, skills, skills.IndexOf(set.Skill),
-                id => $"{engine.Skills.Get(id)!.Display} Lv{st!.Skills[id]}{KindMark(engine.Skills.Get(id)!.At(st.Skills[id])!)}");
+                id => id < 0 ? $"F{-id} (กดปุ่ม)" : $"{engine.Skills.Get(id)!.Display} Lv{st!.Skills[id]}{KindMark(engine.Skills.Get(id)!.At(st.Skills[id])!)}");
+
+            // F1-F8: ตั้งได้แค่ทุกกี่วินาที + เปิด; เดิน = เฉพาะสกิลโจมตี
+            int haveNow = st?.Skills.GetValueOrDefault(set.Skill) ?? 0;
+            bool offense = !set.IsKey && haveNow > 0 && engine.Skills.Get(set.Skill)?.At(haveNow) is { IsOffense: true };
+            Native.EnableWindow(r.H[ColLevel], !set.IsKey);
+            Native.EnableWindow(r.H[ColTarget], !set.IsKey);
+            Native.EnableWindow(r.H[ColWalk], offense);
+            if (set.IsKey)
+            {
+                if (Native.Text(r.H[ColLevel]) != "") Native.SetWindowText(r.H[ColLevel], "");
+                SetCombo(r.H[ColTarget], ref r.Targets, [Engine.SelfTarget], 0, _ => "-");
+                return;
+            }
 
             // เลเวล
             int have = st?.Skills.GetValueOrDefault(set.Skill) ?? 0;
@@ -191,8 +206,11 @@ sealed unsafe class MainWindow
                 SetCombo(r.H[ColTarget], ref r.Targets, targets, targets.IndexOf(kind is TargetKind.Self ? Engine.SelfTarget : set.Target), name => TargetLabel(st, name));
             }
         }
-        finally { updating = false; }
-        RefreshStatus(i);
+        finally
+        {
+            updating = false;
+            RefreshStatus(i); // ทุกทาง รวมแถว F ที่ออกก่อน
+        }
     }
 
     static string KindMark(SkillLevel l) => (l.IsOffense, l.Kind) switch
@@ -244,7 +262,10 @@ sealed unsafe class MainWindow
     {
         var r = ui[i];
         var row = engine.Row(i);
-        string s = !row.Setting.On ? "ปิด" : row.Status.Length > 0 ? row.Status : "รอ";
+        // หยุดเพราะเปลี่ยนแผนที่ = ติ๊กเปิดออกให้เห็นด้วย
+        bool on = Native.SendMessage(r.H[ColOn], Native.BmGetCheck, 0, 0) == 1;
+        if (on != row.Setting.On) { updating = true; Native.SendMessage(r.H[ColOn], Native.BmSetCheck, row.Setting.On ? 1 : 0, 0); updating = false; }
+        string s = !row.Setting.On ? (row.Status.StartsWith("หยุด") ? row.Status : "ปิด") : row.Status.Length > 0 ? row.Status : "รอ";
         if (row.Setting.On && row.Setting.Character.Length > 0 && engine.Find(row.Setting.Character) is null) s = "ออฟไลน์";
         if (s != r.Status) { r.Status = s; Native.SetWindowText(r.H[ColStatus], s); }
     }
@@ -294,7 +315,7 @@ sealed unsafe class MainWindow
                 {
                     if (s.Character == name) return;
                     s.Character = name;
-                    if (st is null || !st.Skills.ContainsKey(s.Skill)) { s.Skill = 0; s.Level = 0; }
+                    if (!s.IsKey && (st is null || !st.Skills.ContainsKey(s.Skill))) { s.Skill = 0; s.Level = 0; }
                     s.Target = Engine.SelfTarget;
                 });
                 RefreshRow(i);
@@ -345,6 +366,12 @@ sealed unsafe class MainWindow
                 bool on = Native.SendMessage(ctl, Native.BmGetCheck, 0, 0) == 1;
                 engine.Change(i, s => s.On = on);
                 RefreshStatus(i);
+                break;
+            }
+            case ColWalk when code == Native.BnClicked:
+            {
+                bool walk = Native.SendMessage(ctl, Native.BmGetCheck, 0, 0) == 1;
+                engine.Change(i, s => s.Walk = walk);
                 break;
             }
             case ColDelete when code == Native.BnClicked:

@@ -92,6 +92,25 @@ Block in eco.exe (VirtualAllocEx, RWX, 4 KB):
 - GUI: two rows for Carldy due in the same second: row 1 "ใช้แล้ว 14:53:36", row 2 "ข้าม: กำลังร่าย / เล็งอยู่ 14:53:36".
 - Test `HookLiveTests`: install / run / reuse / pass-through on the 32-bit `C:\Windows\SysWOW64\charmap.exe`.
 
+## Walking, F1-F8 and player clicks (2026-10-28, not tried live yet)
+
+- Walk: `FUN_0091F230(x, y, 0, 1, 0)` (cdecl, 5 args, walks a straight line; bytes `55 8B EC 83 EC 74 A1 [cookie]`, same as d3d8.dll `walk`).
+  The client does not route around walls, so `Walker` plans with A* on the grid at 0x095AE7AC (EcoTools docs/exe/WALK.md, the same
+  reading as EcoCrawler `ClientGrid.FromMemory`): walkable = record +0x0D & 2, +0x20 == 1, mask bit 0 clear. Legs are straight Bresenham
+  lines (FUN_008F5610 rule) of at most 10 cells; at 7/10 of a leg the next leg is ordered from where the character is (no stop between legs).
+- Warps: record u32 +0 & 0xFFFFFF = the .map event number (bytes 1-3; warps are 10,000,000 + n, also doors / triggers,
+  EcoTools docs/formats/map_collision.md). Every event cell and the ring of 1 cell around it is closed for planning.
+- Stale grid guard: the grid of the old map can stay in memory (EcoCrawler live 2026-10-25); no walkable cell within 2 of us = no walk.
+- Map change while a walk row is on = all rows of that character are switched off.
+- Player clicks: the window procedure (stub version 2) counts WM_LBUTTONDOWN at block +0x208. It cannot tell a ground click from a UI
+  click, so `Walker.ClickKind` (user 2026-10-28: only walk clicks count) watches the next 600 ms: the character moves 0.3 cell while we
+  gave no walk, or moves more than 30° off the direction of our leg = a walk click; no move / moving along our leg = a UI click, ignored.
+  No new leg is ordered while deciding. A walk click = the player is in control until 1 s without clicks and 1 s without moving
+  (own position +0x11824 unchanged). A version 1 block from an older run is chained, not reused.
+- F1-F8: `WM_KEYDOWN` / `WM_KEYUP` (VK_F1 + n, scan code 0x3B + n) posted to the game window. eco.exe imports no DirectInput
+  (only `GetKeyState`), so window messages should reach its key handler; whether the shortcut bar reacts to a posted key is not checked live.
+- `--grid "name"`: read-only print of the grid, event count and the path to the 5 nearest monsters.
+
 ## Open
 
 - Other players' names at +0x118D4 are assumed from the same class as the own actor (players map +0x14); no other player was near in the check.

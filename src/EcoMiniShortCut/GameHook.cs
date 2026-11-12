@@ -14,6 +14,8 @@ static class GameFunc
     public const uint SkillCell = 0x0091A0B0;
     /// <summary>FUN_00915440(): ยกเลิกโหมดเล็ง (ทางคลิกขวาของ client)</summary>
     public const uint AimCancel = 0x00915440;
+    /// <summary>FUN_0091F230(x, y, 0, 1, 0): เดินไปช่อง (เส้นตรง; client ไม่หาทางอ้อมเอง: docs/exe/WALK.md, d3d8.dll คำสั่ง walk)</summary>
+    public const uint Walk = 0x0091F230;
 
     /// <summary>byte ต้นฟังก์ชันที่คาด (ตรวจก่อนเรียก: eco.exe คนละรุ่น = ไม่เรียก กันเกมพัง); cookie / world = ที่อยู่ที่ย้ายตาม ASLR</summary>
     public static (uint Func, byte[] Bytes, int RefAt, uint Ref)[] Checks =>
@@ -22,6 +24,7 @@ static class GameFunc
         (SkillActor, [0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x00, 0x03, 0x00, 0x00, 0xA1], 10, Addr.Cookie),
         (SkillCell, [0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xF8, 0x02, 0x00, 0x00, 0xA1], 10, Addr.Cookie),
         (AimCancel, [0x8B, 0x0D, 0, 0, 0, 0, 0xE8, 0x15, 0x0F, 0xFD, 0xFF, 0x85, 0xC0], 2, Addr.World),
+        (Walk, [0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x74, 0xA1], 7, Addr.Cookie),
     ];
 }
 
@@ -36,16 +39,17 @@ readonly record struct CastTarget(TargetKind Kind, int Actor, int CellX, int Cel
 /// <summary>
 /// โค้ดเครื่อง x86 ที่วางใน eco.exe (ทดสอบได้โดยไม่ต้องมีเกม).
 /// บล็อกหนึ่งหน้า (4 KB): 0x000 window procedure ใหม่, 0x080 ตัวติดตั้ง, 0x0C0 ตัวถาม, 0x100 คำสั่ง (เขียนใหม่ทุกครั้ง),
-/// 0x200 ข้อมูล (procedure เดิม, โหมดเล็งหลังเรียก), 0xF00 ป้าย "EMSC"
+/// 0x200 ข้อมูล (procedure เดิม, โหมดเล็งหลังเรียก, จำนวนคลิกซ้ายของผู้เล่น), 0xF00 ป้าย "EMSC"
 /// </summary>
 static class Stub
 {
-    public const uint WndProcAt = 0x000, InstallAt = 0x080, QueryAt = 0x0C0, ThunkAt = 0x100, OrigAt = 0x200, AimAfterAt = 0x204, SignAt = 0xF00;
+    public const uint WndProcAt = 0x000, InstallAt = 0x080, QueryAt = 0x0C0, ThunkAt = 0x100, OrigAt = 0x200, AimAfterAt = 0x204, ClicksAt = 0x208, SignAt = 0xF00;
     public const uint BlockSize = 0x1000;
     /// <summary>ข้อความ (WM_APP + ...) ที่ให้เกมทำคำสั่งที่ 0x100</summary>
     public const uint Message = 0xBE51;
-    /// <summary>"EMSC" + รุ่นของโค้ด (เปลี่ยนรูปแบบบล็อก = เพิ่มเลข)</summary>
-    public const uint Sign = 0x4353_4D45, Version = 1;
+    public const uint WmLButtonDown = 0x0201;
+    /// <summary>"EMSC" + รุ่นของโค้ด (เปลี่ยนรูปแบบบล็อก = เพิ่มเลข; 2 = นับคลิกซ้าย 2026-10-28)</summary>
+    public const uint Sign = 0x4353_4D45, Version = 2;
 
     sealed class Asm
     {
@@ -59,7 +63,8 @@ static class Stub
     }
 
     /// <summary>
-    /// window procedure ใหม่ (stdcall 4 อาร์กิวเมนต์): msg == Message = เรียกคำสั่งที่ 0x100 คืน eax; อื่น ๆ ส่งต่อให้ procedure เดิม
+    /// window procedure ใหม่ (stdcall 4 อาร์กิวเมนต์): msg == Message = เรียกคำสั่งที่ 0x100 คืน eax; อื่น ๆ ส่งต่อให้ procedure เดิม.
+    /// WM_LBUTTONDOWN (ผู้เล่นคลิกในเกม เช่นสั่งเดิน) = นับที่ 0x208 ก่อนส่งต่อ: walker ปล่อยให้ผู้เล่นคุม
     /// </summary>
     public static byte[] WndProc(uint block, uint callWindowProc) => new Asm()
         .Op(0x55, 0x8B, 0xEC)                                   // push ebp; mov ebp, esp
@@ -67,6 +72,9 @@ static class Stub
         .Op(0x75, 0x0B)                                         // jne passthru
         .Call(block + ThunkAt)                                  // คำสั่ง
         .Op(0x5D, 0xC2, 0x10, 0x00)                             // pop ebp; ret 16
+        .Op(0x81, 0x7D, 0x0C).U32(WmLButtonDown)                // passthru: cmp [ebp+0C], WM_LBUTTONDOWN
+        .Op(0x75, 0x06)                                         // jne +6
+        .Op(0xFF, 0x05).U32(block + ClicksAt)                   // inc dword [0x208]
         .Op(0xFF, 0x75, 0x14, 0xFF, 0x75, 0x10, 0xFF, 0x75, 0x0C, 0xFF, 0x75, 0x08) // push lParam, wParam, msg, hwnd
         .Op(0xFF, 0x35).U32(block + OrigAt)                     // push [procedure เดิม]
         .Call(callWindowProc)
@@ -105,6 +113,13 @@ static class Stub
             .Op(0xB8).U32(1).Op(0xC3)                           // mov eax, 1; ret
             .Bytes;
     }
+
+    /// <summary>คำสั่งเดินไปช่อง (x, y): FUN_0091F230(x, y, 0, 1, 0) แบบ d3d8.dll</summary>
+    public static byte[] WalkThunk(Func<uint, uint> va, int x, int y) => new Asm()
+        .Op(0x6A, 0x00, 0x6A, 0x01, 0x6A, 0x00)                 // push 0; push 1; push 0
+        .Push((uint)y).Push((uint)x).Call(va(GameFunc.Walk)).Pop(20)
+        .Op(0xB8).U32(1).Op(0xC3)
+        .Bytes;
 
     /// <summary>ป้ายท้ายบล็อก: "EMSC", รุ่น, หน้าต่าง, ที่อยู่บล็อก</summary>
     public static byte[] Signature(uint block, uint hwnd) => new Asm().U32(Sign).U32(Version).U32(hwnd).U32(block).Bytes;
@@ -287,5 +302,43 @@ sealed class GameHook
             }
             catch (IOException e) { return new(false, e.Message); }
         }
+    }
+
+    /// <summary>สั่งเดินไปช่อง (x, y) ทางตรง</summary>
+    public CastResult Walk(int x, int y)
+    {
+        lock (gate)
+        {
+            try
+            {
+                if (!Native.IsWindow(hwnd)) return new(false, "หน้าต่างเกมปิดแล้ว");
+                var r = Run(Stub.WalkThunk(m.Va, x, y));
+                return r is null ? new(false, "เกมไม่ตอบใน 3 วินาที") : r != 1 ? new(false, $"เกมไม่ได้ทำคำสั่ง ({r})") : new(true, "ok");
+            }
+            catch (IOException e) { return new(false, e.Message); }
+        }
+    }
+
+    /// <summary>
+    /// กด F1-F8 (n = 1-8): ส่ง WM_KEYDOWN / WM_KEYUP ไปที่หน้าต่างเกม (eco.exe ไม่ใช้ DirectInput: อ่านปุ่มจากข้อความของหน้าต่าง + GetKeyState).
+    /// แถบ F1-F12 ของเกม (CShortcutIcon) ใช้ของในช่องนั้นเอง
+    /// </summary>
+    public CastResult PressKey(int n)
+    {
+        if (n is < 1 or > 12) return new(false, "ปุ่มไม่ถูกต้อง");
+        if (!Native.IsWindow(hwnd)) return new(false, "หน้าต่างเกมปิดแล้ว");
+        uint vk = 0x70 + (uint)(n - 1), scan = 0x3B + (uint)(n - 1); // VK_F1, scan code F1 = 0x3B
+        nint down = (nint)(1 | (scan << 16)), up = (nint)(1 | (scan << 16) | 0xC000_0000u);
+        if (!Native.PostMessage(hwnd, 0x0100, (nint)vk, down)) return new(false, "ส่งปุ่มไม่ได้");
+        Thread.Sleep(30);
+        Native.PostMessage(hwnd, 0x0101, (nint)vk, up);
+        return new(true, "ok");
+    }
+
+    /// <summary>จำนวนคลิกซ้ายของผู้เล่นในหน้าต่างเกม (นับโดย window procedure ของเรา)</summary>
+    public uint Clicks()
+    {
+        try { return m.U32(block + Stub.ClicksAt); }
+        catch (IOException) { return 0; }
     }
 }

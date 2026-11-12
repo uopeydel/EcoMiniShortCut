@@ -33,6 +33,12 @@ public class HookLiveTests
             Assert.Equal(hook.Block, again!.Block);
             Assert.Equal(7u, again.Run([0xB8, 7, 0, 0, 0, 0xC3]));
 
+            // คลิกซ้ายของผู้ใช้ = นับในบล็อก
+            uint clicks = again.Clicks();
+            Native.SendMessage(hwnd, Stub.WmLButtonDown, 0, 0);
+            Native.SendMessage(hwnd, Stub.WmLButtonDown, 0, 0);
+            Assert.Equal(clicks + 2, again.Clicks());
+
             // ข้อความอื่นไปถึง procedure เดิม: เปลี่ยนชื่อหน้าต่างแล้วอ่านกลับ
             Assert.True(Native.SetWindowText(hwnd, "ems-test"));
             Assert.Equal("ems-test", Native.Text(hwnd));

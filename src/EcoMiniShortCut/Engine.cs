@@ -9,7 +9,15 @@ sealed class RowSetting
 {
     /// <summary>ชื่อตัวละครที่กดสกิล</summary>
     public string Character { get; set; } = "";
+    /// <summary>เลขสกิล; -1 ถึง -8 = กดปุ่ม F1-F8 ในเกม (ผู้ใช้ 2026-10-28: เช่นยาที่ F1 ทุก 20 วินาที)</summary>
     public int Skill { get; set; }
+    /// <summary>สกิลโจมตี: ไม่มีมอนในระยะ = เดินไปหา</summary>
+    public bool Walk { get; set; }
+
+    public const int MaxKey = 8;
+    [JsonIgnore] public bool IsKey => Skill is < 0 and >= -MaxKey;
+    /// <summary>เลขปุ่ม F (1-8; ไม่ใช่แถวปุ่ม = 0)</summary>
+    [JsonIgnore] public int Key => IsKey ? -Skill : 0;
     /// <summary>เลเวลที่จะใช้ (0 = เลเวลสูงสุดที่มี)</summary>
     public int Level { get; set; }
     /// <summary>ชื่อเป้า ("" = ตัวเอง)</summary>
@@ -59,11 +67,12 @@ sealed class SystemClock : IClock
 }
 
 /// <summary>เกมหนึ่งตัวในมุมของคิว (แยกไว้ให้ test ใช้เกมปลอมได้)</summary>
-interface IGameClient
+interface IGameClient : IWalkClient
 {
-    GameState? ReadState();
     CastState? ReadCast();
     CastResult Cast(int skill, int level, CastTarget target);
+    /// <summary>กดปุ่ม F (1-8)</summary>
+    CastResult PressKey(int n);
 }
 
 /// <summary>ผลของการร่ายที่ดูจากหน่วยความจำหลังสั่ง</summary>
@@ -94,13 +103,33 @@ sealed class CastJudge(CastState before)
 /// <summary>
 /// คิวของเกมหนึ่งตัว (ผู้ใช้ 2026-10-26): แต่ละจอมี thread ของตัวเอง = จอต่างกันร่ายพร้อมกันได้.
 /// ในจอเดียวกัน แถวที่ถึงเวลาเข้าคิวตามเวลา (เท่ากัน = ตามลำดับแถว): ตัวละครยังร่าย / เล็งอยู่ = รอ; ร่ายสำเร็จ = รอจนร่ายเสร็จแล้วค่อยตัวต่อไป,
-/// นับรอบใหม่จากเวลาที่ร่ายจริง; ร่ายไม่สำเร็จ (คูลดาวน์ ฯลฯ) = ไปต่อท้ายคิว ลองใหม่ (เว้น 2, 4, 8 ... วินาที ไม่เกินรอบของแถว)
+/// นับรอบใหม่จากเวลาที่ร่ายจริง; ร่ายไม่สำเร็จ (คูลดาวน์ ฯลฯ) = ไปต่อท้ายคิว ลองใหม่ (เว้น 2, 4, 8 ... วินาที ไม่เกินรอบของแถว).
+/// แถว F1-F8 = กดปุ่มนั้นในเกม (ผลดูไม่ได้: ถือว่าสำเร็จ). แถวโจมตีที่ติ๊ก "เดิน" = ไม่มีมอนในระยะก็เดินไปหา (Walker);
+/// ระหว่างมีแถวเดินเปิดอยู่ แผนที่เปลี่ยน (เผลอเข้าวาป) = ปิดทุกแถวของตัวละครนั้นทันที (ผู้ใช้ 2026-10-28)
 /// </summary>
-sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows, SkillTable skills, IClock clock, TargetClaims? claims = null)
+sealed class ClientQueue
 {
     /// <summary>ร่ายเสร็จช้าสุดเท่านี้ (ไม่ว่างเกินนี้ = เลิกรอ)</summary>
     public const int MaxCastWait = 60_000;
     public const int Poll = 20;
+    /// <summary>แถวเดินที่ไม่มีมอนในระยะ = ลองใหม่เร็ว ๆ (กำลังเดินเข้าไป)</summary>
+    public const int WalkRetryMs = 500;
+
+    readonly IGameClient client;
+    readonly Func<IReadOnlyList<RowState>> rows;
+    readonly SkillTable skills;
+    readonly IClock clock;
+    readonly TargetClaims? claims;
+    readonly Action<string, string>? stopCharacter;
+    readonly Walker walker;
+    uint walkMap;
+
+    public ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows, SkillTable skills, IClock clock, TargetClaims? claims = null,
+        Action<string, string>? stopCharacter = null)
+    {
+        (this.client, this.rows, this.skills, this.clock, this.claims, this.stopCharacter) = (client, rows, skills, clock, claims, stopCharacter);
+        walker = new Walker(client, claims ?? TargetClaims.None, clock);
+    }
 
     /// <summary>แถวที่ถึงคิวของตัวละครนี้ (null = ยังไม่มี)</summary>
     internal static RowState? PickNext(IReadOnlyList<RowState> rows, string character, DateTime now)
@@ -114,15 +143,61 @@ sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows,
         return best;
     }
 
+    /// <summary>แถวโจมตีที่ติ๊กเดินของตัวละครนี้ + ระยะที่ต้องเข้าให้ถึง (น้อยสุดของทุกแถว = ทุกสกิลยิงถึง)</summary>
+    (List<RowState> Rows, int Reach) WalkRows(IReadOnlyList<RowState> all, GameState st)
+    {
+        var list = new List<RowState>();
+        int reach = int.MaxValue;
+        foreach (var r in all)
+        {
+            if (!r.Setting.On || !r.Setting.Walk || r.Setting.Character != st.Name || r.Setting.IsKey) continue;
+            int have = st.Skills.GetValueOrDefault(r.Setting.Skill);
+            if (have <= 0) continue;
+            var info = skills.Get(r.Setting.Skill)?.At(r.Setting.Level <= 0 ? have : Math.Min(r.Setting.Level, have));
+            if (info is not { IsOffense: true }) continue;
+            list.Add(r);
+            reach = Math.Min(reach, info.Kind == TargetKind.Self ? 1 : Engine.AttackReach(info));
+        }
+        return (list, reach);
+    }
+
     /// <summary>ทำหนึ่งขั้น (false = ไม่มีงาน ให้พักก่อน)</summary>
     public bool Step()
     {
         var now = clock.Now;
-        if (!rows().Any(r => r.Setting.On && r.Next <= now && r.NotBefore <= now)) return false; // ไม่มีแถวไหนถึงเวลา: ไม่ต้องอ่านเกม
+        var all = rows();
+        bool due = all.Any(r => r.Setting.On && r.Next <= now && r.NotBefore <= now);
+        bool anyWalk = all.Any(r => r.Setting.On && r.Setting.Walk);
+        if (!due && !anyWalk) { walkMap = 0; return false; } // ไม่มีแถวไหนถึงเวลา: ไม่ต้องอ่านเกม
         var st = client.ReadState();
         if (st is null) return false;
-        var row = PickNext(rows(), st.Name, clock.Now);
-        if (row is null) return false;
+
+        var (walkRows, reach) = WalkRows(all, st);
+        if (walkRows.Count > 0)
+        {
+            // เผลอเข้าวาป / เปลี่ยนแผนที่ระหว่างเดิน = หยุดทุก action ของตัวละครนี้
+            if (walkMap != 0 && walkMap != st.Map)
+            {
+                walkMap = 0;
+                walker.Reset();
+                stopCharacter?.Invoke(st.Name, $"หยุด: เปลี่ยนแผนที่ {clock.Now:HH:mm:ss}");
+                return true;
+            }
+            walkMap = st.Map;
+        }
+        else { walkMap = 0; walker.Reset(); }
+
+        var row = due ? PickNext(all, st.Name, clock.Now) : null;
+        if (row is not null) return Run(row, st, walkRows.Contains(row), reach);
+
+        if (walkRows.Count == 0) return false;
+        walker.Tick(st, reach);
+        if (walker.Status.Length > 0) foreach (var r in walkRows) r.Status = walker.Status;
+        return false; // เดินอยู่: พักก่อนดูรอบต่อไป (~100 ms)
+    }
+
+    bool Run(RowState row, GameState st, bool walks, int reach)
+    {
         var set = row.Setting;
         int secs = Math.Max(1, set.Seconds);
 
@@ -136,16 +211,37 @@ sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows,
             return true;
         }
 
-        var plan = Engine.Plan(st, set, skills, out string why, claims);
-        if (plan is null)
+        var start = clock.Now;
+        if (set.IsKey)
         {
-            // ข้ามรอบนี้ (เป้าไม่อยู่ใกล้ / ไม่มีสกิล): นับรอบใหม่
-            row.Next = row.QueueKey = clock.Now.AddSeconds(secs);
-            row.Status = $"{why} {clock.Now:HH:mm:ss}";
+            // F1-F8: กดแล้วนับรอบใหม่; ของในช่องนั้นร่าย / ใช้ = รอจนเสร็จ
+            var k = client.PressKey(set.Key);
+            if (!k.Ok) { Failed(row, k.Text, secs); return true; }
+            row.Next = row.QueueKey = start.AddSeconds(secs);
+            row.Fails = 0;
+            row.NotBefore = DateTime.MinValue;
+            WaitIdle(300);
+            row.Status = $"✓ F{set.Key} {start:HH:mm:ss} → {row.Next:HH:mm:ss}";
             return true;
         }
 
-        var start = clock.Now;
+        var plan = Engine.Plan(st, set, skills, out string why, claims);
+        if (plan is null)
+        {
+            if (!walks)
+            {
+                // ข้ามรอบนี้ (เป้าไม่อยู่ใกล้ / ไม่มีสกิล): นับรอบใหม่
+                row.Next = row.QueueKey = clock.Now.AddSeconds(secs);
+                row.Status = $"{why} {clock.Now:HH:mm:ss}";
+                return true;
+            }
+            // แถวเดิน: เดินเข้าไปแล้วลองใหม่เร็ว ๆ
+            row.Next = row.QueueKey = clock.Now.AddMilliseconds(WalkRetryMs);
+            walker.Tick(st, reach);
+            row.Status = walker.Status.Length > 0 ? walker.Status : why;
+            return false;
+        }
+
         var res = client.Cast(set.Skill, plan.Value.Level, plan.Value.Target);
         if (!res.Ok) { Failed(row, res.Text, secs); return true; }
 
@@ -169,14 +265,21 @@ sealed class ClientQueue(IGameClient client, Func<IReadOnlyList<RowState>> rows,
         row.Fails = 0;
         row.NotBefore = DateTime.MinValue;
         row.Status = "กำลังร่าย";
+        WaitIdle(0);
+        row.Status = $"✓ {start:HH:mm:ss} → {row.Next:HH:mm:ss}";
+        return true;
+    }
+
+    /// <summary>รอจนไม่ร่าย / เล็งแล้ว (first = รอก่อนเริ่มดูกี่ ms: ให้เกมรับปุ่มก่อน)</summary>
+    void WaitIdle(int first)
+    {
+        if (first > 0) clock.Sleep(first);
         for (int t = 0; t < MaxCastWait; t += Poll)
         {
             var c = client.ReadCast();
             if (c is null || !c.Value.Busy) break;
             clock.Sleep(Poll);
         }
-        row.Status = $"✓ {start:HH:mm:ss} → {row.Next:HH:mm:ss}";
-        return true;
     }
 
     void Failed(RowState row, string why, int secs)
@@ -206,8 +309,11 @@ sealed class TargetClaims(Func<DateTime>? now = null, Random? random = null)
     /// <summary>จอ (pid) -> (แผนที่, มอน, เวลาที่เล็ง)</summary>
     readonly Dictionary<int, (uint Map, int Monster, DateTime At)> claims = [];
 
-    /// <summary>เลือกเป้าจาก candidates แล้วจดว่าจอนี้เล็งตัวนั้น (ไม่มี = null)</summary>
-    public Unit? Pick(GameState st, IReadOnlyList<Unit> candidates)
+    /// <summary>
+    /// เลือกเป้าจาก candidates แล้วจดว่าจอนี้เล็งตัวนั้น (ไม่มี = null). nearestFirst = เท่ากันแล้วไม่ใช่ตัวเดิม เอาตัวแรกของ candidates
+    /// (ผู้เรียกเรียงใกล้ไกลไว้: เดินหามอนตัวใกล้สุด) แทนสุ่ม
+    /// </summary>
+    public Unit? Pick(GameState st, IReadOnlyList<Unit> candidates, bool nearestFirst = false)
     {
         if (candidates.Count == 0) return null;
         lock (gate)
@@ -219,7 +325,7 @@ sealed class TargetClaims(Func<DateTime>? now = null, Random? random = null)
             int mine = claims.TryGetValue(st.ProcessId, out var own) && own.Map == st.Map ? own.Monster : 0;
             int least = candidates.Min(u => counts.GetValueOrDefault(u.Id));
             var free = candidates.Where(u => counts.GetValueOrDefault(u.Id) == least).ToList();
-            var pick = free.FirstOrDefault(u => u.Id == mine) ?? free[random.Next(free.Count)];
+            var pick = free.FirstOrDefault(u => u.Id == mine) ?? (nearestFirst ? free[0] : free[random.Next(free.Count)]);
             claims[st.ProcessId] = (st.Map, pick.Id, t);
             return pick;
         }
@@ -250,6 +356,10 @@ sealed class GameSession(GameMemory memory) : IGameClient, IDisposable
     public CastState? ReadCast() => GameReader.ReadCast(Memory);
     public CastResult Cast(int skill, int level, CastTarget target) =>
         Hook(out string why) is { } h ? h.Cast(skill, level, target) : new(false, why);
+    public CastResult PressKey(int n) => Hook(out string why) is { } h ? h.PressKey(n) : new(false, why);
+    public CastResult Walk(int x, int y) => Hook(out string why) is { } h ? h.Walk(x, y) : new(false, why);
+    public WalkGrid? ReadGrid(uint map) => WalkGrid.Read(Memory, map);
+    public uint PlayerClicks() => Hook(out _)?.Clicks() ?? 0;
 
     public void Start(ClientQueue queue)
     {
@@ -338,6 +448,18 @@ sealed class Engine : IDisposable
         Save();
     }
 
+    /// <summary>ปิดทุกแถวของตัวละครนี้ (เผลอเปลี่ยนแผนที่ระหว่างเดิน; เรียกจาก thread คิว)</summary>
+    void StopCharacter(string name, string why)
+    {
+        lock (gate)
+            foreach (var r in rows.Where(r => r.Setting.Character == name && r.Setting.On))
+            {
+                r.Setting.On = false;
+                r.Status = why;
+            }
+        Save();
+    }
+
     // ---------------------------------------------------------------- games
 
     /// <summary>ตัวละครที่ออนอยู่</summary>
@@ -380,7 +502,7 @@ sealed class Engine : IDisposable
                 s = new GameSession(m);
                 bool start;
                 lock (gate) { games[pid] = s; start = running; }
-                if (start) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance, claims));
+                if (start) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance, claims, StopCharacter));
             }
             var st = GameReader.Read(s.Memory);
             lock (gate) s.State = st;
@@ -392,7 +514,7 @@ sealed class Engine : IDisposable
     {
         List<GameSession> list;
         lock (gate) { running = true; list = [.. games.Values]; }
-        foreach (var s in list) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance, claims));
+        foreach (var s in list) s.Start(new ClientQueue(s, Rows, Skills, SystemClock.Instance, claims, StopCharacter));
     }
 
     /// <summary>

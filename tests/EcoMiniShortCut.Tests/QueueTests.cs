@@ -35,6 +35,12 @@ sealed class FakeGame(IClock clock, string name, int castMs = 1000) : IGameClien
         return new CastState(0, 0, 0, lastCastMs, lastCastMs);
     }
 
+    public readonly List<(int Key, DateTime At)> Keys = [];
+    public CastResult PressKey(int n) { Keys.Add((n, clock.Now)); return new(true, "ok"); }
+    public CastResult Walk(int x, int y) => new(true, "ok");
+    public WalkGrid? ReadGrid(uint map) => null;
+    public uint PlayerClicks() => 0;
+
     public CastResult Cast(int skill, int level, CastTarget target)
     {
         start = clock.Now;
@@ -125,6 +131,23 @@ public class QueueTests
         RunUntil(q, clock, T0.AddSeconds(5));
         var c = Assert.Single(game.Casts);
         Assert.InRange(c.At, T0.AddMilliseconds(2300), T0.AddMilliseconds(2400));
+    }
+
+    [Fact]
+    public void FunctionKeyRowPressesEverySeconds()
+    {
+        // ผู้ใช้ 2026-10-28: ยาที่ F1 ทุก 20 วินาที
+        var clock = new FakeClock(T0);
+        var game = new FakeGame(clock, "Necy");
+        var f1 = new RowState(new RowSetting { Character = "Necy", Skill = -1, Seconds = 20, On = true });
+        Assert.True(f1.Setting.IsKey);
+        Assert.Equal(1, f1.Setting.Key);
+        var q = new ClientQueue(game, () => [f1], Table(), clock);
+        RunUntil(q, clock, T0.AddSeconds(45));
+        Assert.Equal([0.0, 20.0, 40.0], game.Keys.Select(k => Math.Round((k.At - T0).TotalSeconds, 1)));
+        Assert.All(game.Keys, k => Assert.Equal(1, k.Key));
+        Assert.Empty(game.Casts);
+        Assert.StartsWith("✓ F1", f1.Status);
     }
 
     [Fact]

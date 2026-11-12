@@ -62,6 +62,9 @@ sealed class GameState
     public required uint Map { get; init; }
     public required int CellX { get; init; }
     public required int CellY { get; init; }
+    /// <summary>ตำแหน่งจริงของตัวเรา (1/100 ช่อง; ไว้ดูว่าหยุดนิ่งหรือยัง)</summary>
+    public float OwnX { get; init; }
+    public float OwnZ { get; init; }
     /// <summary>สกิลที่เรียนแล้ว: เลขสกิล -> เลเวล</summary>
     public required Dictionary<int, int> Skills { get; init; }
     /// <summary>ผู้เล่น (ไม่รวมตัวเรา) + พาร์ทเนอร์ ที่เกมรู้จัก</summary>
@@ -136,7 +139,7 @@ static class GameReader
 
             return new GameState
             {
-                ProcessId = m.ProcessId, Name = name, OwnId = ownId, Map = m.U32(m.Va(Addr.MapId)), CellX = cx, CellY = cy,
+                ProcessId = m.ProcessId, Name = name, OwnId = ownId, Map = m.U32(m.Va(Addr.MapId)), CellX = cx, CellY = cy, OwnX = ox, OwnZ = oz,
                 Skills = ReadSkills(m, own), Units = units, Monsters = monsters,
                 SkillState = (int)m.U32(own + Addr.ActorSkillState), AimMode = (int)m.U32(m.Va(Addr.AimMode)), WalkCast = (int)m.U32(m.Va(Addr.WalkCast)),
             };
